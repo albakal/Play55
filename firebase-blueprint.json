@@ -43,7 +43,7 @@
     },
     "StoreAppItem": {
       "title": "StoreAppItem",
-      "description": "Public Play55 Android application listing shared across all visitors and devices via permanent ?app=APP_ID links (no PII stored).",
+      "description": "Public Omran play store Android application listing shared across all visitors and devices via permanent ?app=APP_ID or ?s=CODE links (no PII stored).",
       "type": "object",
       "properties": {
         "id": {
@@ -311,6 +311,61 @@
         }
       },
       "required": ["code", "appId", "ownerUid", "appName", "developer", "shortDescription", "versionName", "iconUrl", "createdAt", "updatedAt"]
+    },
+    "AppVersion": {
+      "title": "AppVersion",
+      "description": "Immutable release history record for an Omran play store application version.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "appId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "versionName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "versionCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "sizeMB": {
+          "type": "number"
+        },
+        "apkFilename": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "apkSha256": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "whatsNew": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "releasedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "appId", "ownerUid", "versionName", "versionCode", "sizeMB", "apkFilename", "whatsNew", "releasedAt"]
     }
   },
   "firestore": {
@@ -324,13 +379,19 @@
       "schema": {
         "$ref": "#/entities/StoreAppItem"
       },
-      "description": "Public Play55 application listings readable by any visitor and writable only by the authenticated ownerUid."
+      "description": "Public Omran play store application listings readable by any visitor and writable only by the authenticated ownerUid or admin."
     },
     "/apps/{appId}/reviews/{reviewId}": {
       "schema": {
         "$ref": "#/entities/AppReview"
       },
       "description": "Public reviews for a specific application."
+    },
+    "/apps/{appId}/versions/{versionId}": {
+      "schema": {
+        "$ref": "#/entities/AppVersion"
+      },
+      "description": "Release version history for a specific application managed by its owner or store admin."
     },
     "/shortLinks/{code}": {
       "schema": {

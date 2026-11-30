@@ -4,10 +4,14 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Edit3,
   ExternalLink,
   FileArchive,
+  HardDrive,
+  History,
   ImagePlus,
   Link2,
   Lock,
@@ -18,19 +22,23 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
   User as UserIcon,
   X,
 } from 'lucide-react';
 import type {
   AppCategory,
+  AppVersionRecord,
   DeveloperSessionUser,
   ExtractedApkInfo,
   StoreApp,
 } from '../types.ts';
 import { resolveAssetUrl } from '../catalog/fallbackStore.ts';
+import { STORE_NAME, isAdminUser } from '../config/storeConfig.ts';
 import {
   auth,
+  cloudDeleteApp,
   cloudPublishOrUpdateApp,
   compressBlobToDataUrl,
   compressImageDataUrlForCloud,
@@ -38,13 +46,16 @@ import {
 import { parseApkFile } from '../utils/apkParser.ts';
 import {
   buildSampleApkFileClient,
+  localDeleteApp,
   localMarkAppSynced,
   localPublishApp,
   localUpdateApp,
 } from '../utils/localStoreEngine.ts';
 import {
+  buildCanonicalAppPageUrl,
   buildCompressedShortShareUrl,
   buildPermanentAppShareUrl,
+  resolveStorePath,
 } from '../utils/shareLink.ts';
 import { shareShortLinkWithAppImage } from '../utils/shareWithImage.ts';
 import { AppIcon } from './AppIcon.tsx';
@@ -62,7 +73,7 @@ interface UploadStudioViewProps {
     email: string;
     password: string;
   }) => Promise<void>;
-  onGoogleSignIn: () => Promise<void>;
+  onGoogleSignIn: (loginHint?: string) => Promise<void>;
   onSignOut: () => Promise<void>;
   getAuthToken: () => Promise<string | null>;
   onBack: () => void;
@@ -70,6 +81,7 @@ interface UploadStudioViewProps {
   onStartEdit: (app: StoreApp) => void;
   onCancelEdit: () => void;
   onAppSaved: (savedApp: StoreApp, isUpdate: boolean) => void;
+  onAppDeleted?: (appId: string) => void;
 }
 
 const CATEGORIES: AppCategory[] = [
@@ -113,13 +125,14 @@ export function UploadStudioView({
   onStartEdit,
   onCancelEdit,
   onAppSaved,
+  onAppDeleted,
 }: UploadStudioViewProps) {
   const apkInputRef = useRef<HTMLInputElement>(null);
   const customIconInputRef = useRef<HTMLInputElement>(null);
   const screenshotsInputRef = useRef<HTMLInputElement>(null);
 
   // Manual Auth form state
-  const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
+  const [authMode, setAuthMode] = useState<'register' | 'login'>('login');
   const [authName, setAuthName] = useState('');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -133,7 +146,10 @@ export function UploadStudioView({
   const [customIconFile, setCustomIconFile] = useState<File | null>(null);
   const [customIconPreview, setCustomIconPreview] = useState<string | null>(null);
 
+  const [existingScreenshots, setExistingScreenshots] = useState<string[]>([]);
   const [screenshots, setScreenshots] = useState<PromoPreview[]>([]);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Form fields
   const [name, setName] = useState('');
@@ -147,7 +163,6 @@ export function UploadStudioView({
   const [versionCode, setVersionCode] = useState('');
   const [minAndroid, setMinAndroid] = useState('Android 8.0+');
   const [ageRating, setAgeRating] = useState('+3');
-  const [externalApkUrl, setExternalApkUrl] = useState('');
   const [autoSignUnsigned, setAutoSignUnsigned] = useState(true);
 
   const [uploading, setUploading] = useState(false);
@@ -155,11 +170,14 @@ export function UploadStudioView({
   const [error, setError] = useState<string | null>(null);
   const [lastSavedBanner, setLastSavedBanner] = useState<{
     app: StoreApp;
+    canonicalUrl: string;
     shareUrl: string;
     isUpdate: boolean;
     cloudSyncWarning?: string;
   } | null>(null);
   const [copiedAppId, setCopiedAppId] = useState<string | null>(null);
+  const [copiedCanonicalId, setCopiedCanonicalId] = useState<string | null>(null);
+  const [expandedVersionsId, setExpandedVersionsId] = useState<string | null>(null);
   const [sharedStatus, setSharedStatus] = useState<{ id: string; text: string } | null>(null);
 
   useEffect(() => {
@@ -178,6 +196,7 @@ export function UploadStudioView({
         if (prev) URL.revokeObjectURL(prev);
         return null;
       });
+      setExistingScreenshots(editingApp.screenshots || []);
       setScreenshots([]);
       setName(editingApp.name);
       setDeveloper(editingApp.developer);
@@ -190,7 +209,6 @@ export function UploadStudioView({
       setVersionCode(editingApp.versionCode);
       setMinAndroid(editingApp.minAndroid);
       setAgeRating(editingApp.ageRating);
-      setExternalApkUrl(editingApp.externalApkUrl || '');
     }
   }, [editingApp]);
 
@@ -199,6 +217,24 @@ export function UploadStudioView({
       preferPathShortLink: serverOnline || Boolean(targetApp.serverSynced),
       serverOnline,
     });
+  };
+
+  const handleCopyCanonicalLink = async (targetApp: StoreApp, explicitCanonical?: string) => {
+    try {
+      const canonical =
+        explicitCanonical ||
+        buildCanonicalAppPageUrl(targetApp, {
+          preferPathShortLink: serverOnline || Boolean(targetApp.serverSynced),
+          serverOnline: serverOnline || Boolean(targetApp.serverSynced),
+        });
+      await navigator.clipboard.writeText(canonical);
+      setCopiedCanonicalId(targetApp.id);
+      window.setTimeout(() => {
+        setCopiedCanonicalId((prev) => (prev === targetApp.id ? null : prev));
+      }, 2500);
+    } catch {
+      setCopiedCanonicalId(null);
+    }
   };
 
   const handleCopyAppLink = async (targetApp: StoreApp) => {
@@ -239,6 +275,7 @@ export function UploadStudioView({
     setCustomIconFile(null);
     if (customIconPreview) URL.revokeObjectURL(customIconPreview);
     setCustomIconPreview(null);
+    setExistingScreenshots([]);
     setScreenshots([]);
     setName('');
     setDeveloper(user?.displayName || '');
@@ -251,7 +288,6 @@ export function UploadStudioView({
     setVersionCode('');
     setMinAndroid('Android 8.0+');
     setAgeRating('+3');
-    setExternalApkUrl('');
   };
 
   const processApkFile = async (file: File) => {
@@ -298,7 +334,7 @@ export function UploadStudioView({
     try {
       let sampleFile: File | null = null;
       try {
-        const res = await fetch('./api/sample-apk');
+        const res = await fetch(resolveStorePath('api/sample-apk'));
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && !contentType.includes('text/html')) {
           const blob = await res.blob();
@@ -398,20 +434,6 @@ export function UploadStudioView({
       return;
     }
 
-    const trimmedExternalUrl = externalApkUrl.trim();
-    if (trimmedExternalUrl) {
-      try {
-        const parsed = new URL(trimmedExternalUrl);
-        if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-          setError('رابط التوزيع الخارجي يجب أن يبدأ ببروتوكول HTTPS الآمن فقط.');
-          return;
-        }
-      } catch {
-        setError('يرجى إدخال رابط HTTPS صحيح لملف APK الخارجي أو تركه فارغاً.');
-        return;
-      }
-    }
-
     let idToken: string | null = null;
     try {
       idToken = await getAuthToken();
@@ -454,7 +476,6 @@ export function UploadStudioView({
     );
     formData.append('minAndroid', minAndroid.trim() || editingApp?.minAndroid || 'Android 8.0+');
     formData.append('ageRating', ageRating);
-    formData.append('externalApkUrl', trimmedExternalUrl);
     formData.append('autoSignUnsigned', autoSignUnsigned ? 'true' : 'false');
     if (extracted) {
       formData.append('sizeMB', String(extracted.sizeMB || 1));
@@ -464,6 +485,55 @@ export function UploadStudioView({
     setUploading(true);
     setUploadProgress(0);
 
+    // Prepare portable compressed icon & promo screenshots so both Express and static hosts preserve visuals
+    let preparedPortableIcon = '';
+    if (customIconFile) {
+      preparedPortableIcon =
+        (await compressBlobToDataUrl(customIconFile, 90_000, 256)) ||
+        (await fileToDataUrl(customIconFile).catch(() => ''));
+    } else if (extracted?.iconBlob) {
+      preparedPortableIcon =
+        (await compressBlobToDataUrl(extracted.iconBlob, 90_000, 256)) ||
+        extracted.iconDataUrl ||
+        '';
+    } else if (extracted?.iconDataUrl) {
+      preparedPortableIcon =
+        (await compressImageDataUrlForCloud(extracted.iconDataUrl, 90_000, 256)) ||
+        extracted.iconDataUrl;
+    } else if (editingApp?.iconUrl) {
+      preparedPortableIcon =
+        (await compressImageDataUrlForCloud(editingApp.iconUrl, 90_000, 256)) ||
+        editingApp.iconUrl;
+    }
+    if (preparedPortableIcon && preparedPortableIcon.length <= 140_000) {
+      formData.append('portableIconUrl', preparedPortableIcon);
+    }
+
+    const preparedPortableShots: string[] = [];
+    for (const existingShot of existingScreenshots) {
+      if (preparedPortableShots.length >= 6) break;
+      const compacted =
+        (await compressImageDataUrlForCloud(existingShot, 100_000, 720)) || existingShot;
+      if (compacted && compacted.length <= 140_000) {
+        preparedPortableShots.push(compacted);
+      }
+    }
+    for (const item of screenshots) {
+      if (preparedPortableShots.length >= 8) break;
+      const compressed =
+        (await compressBlobToDataUrl(item.file, 100_000, 720)) ||
+        (await fileToDataUrl(item.file).catch(() => ''));
+      if (compressed && compressed.length <= 140_000) {
+        preparedPortableShots.push(compressed);
+      }
+    }
+    if (
+      preparedPortableShots.length > 0 ||
+      (isUpdate && existingScreenshots.length !== (editingApp?.screenshots?.length || 0))
+    ) {
+      formData.append('portableScreenshots', JSON.stringify(preparedPortableShots));
+    }
+
     const finalizeSave = async (savedApp: StoreApp, fromServer: boolean) => {
       let workingApp: StoreApp = { ...savedApp };
       let syncedToCloud = Boolean(savedApp.syncedToCloud);
@@ -471,36 +541,13 @@ export function UploadStudioView({
       let resolvedShortCode = savedApp.shortCode;
       let cloudSyncWarning: string | undefined;
 
-      // Always prefer direct compressed File/Blob sources over ephemeral ./uploads/... paths
-      let candidateIconUrl = savedApp.iconUrl;
-      if (customIconFile) {
-        candidateIconUrl =
-          (await compressBlobToDataUrl(customIconFile, 90_000, 256)) ||
-          (await fileToDataUrl(customIconFile).catch(() => savedApp.iconUrl));
-      } else if (extracted?.iconBlob) {
-        candidateIconUrl =
-          (await compressBlobToDataUrl(extracted.iconBlob, 90_000, 256)) ||
-          extracted.iconDataUrl ||
-          savedApp.iconUrl;
-      } else if (extracted?.iconDataUrl) {
-        candidateIconUrl =
-          (await compressImageDataUrlForCloud(extracted.iconDataUrl, 90_000, 256)) ||
-          extracted.iconDataUrl;
-      }
-
-      let candidateScreenshots = savedApp.screenshots;
-      if (screenshots.length > 0) {
-        const convertedShots: string[] = [];
-        for (const item of screenshots.slice(0, 4)) {
-          const compressed =
-            (await compressBlobToDataUrl(item.file, 100_000, 720)) ||
-            (await fileToDataUrl(item.file).catch(() => ''));
-          if (compressed) convertedShots.push(compressed);
-        }
-        if (convertedShots.length > 0) {
-          candidateScreenshots = convertedShots;
-        }
-      }
+      const candidateIconUrl = preparedPortableIcon || savedApp.iconUrl;
+      const candidateScreenshots =
+        preparedPortableShots.length > 0
+          ? preparedPortableShots
+          : isUpdate && existingScreenshots.length !== (editingApp?.screenshots?.length || 0)
+          ? existingScreenshots
+          : savedApp.screenshots;
 
       if (user.provider === 'google' && auth.currentUser?.emailVerified) {
         try {
@@ -558,12 +605,12 @@ export function UploadStudioView({
             : undefined;
           const shortHeaders: Record<string, string> = {
             'Content-Type': 'application/json',
-            'X-Requested-With': 'Play55',
+            'X-Requested-With': 'OmranPlayStore',
           };
           if (idToken) {
             shortHeaders['Authorization'] = `Bearer ${idToken}`;
           }
-          const slRes = await fetch('./api/short-links', {
+          const slRes = await fetch(resolveStorePath('api/short-links'), {
             method: 'POST',
             credentials: 'include',
             headers: shortHeaders,
@@ -620,9 +667,20 @@ export function UploadStudioView({
         );
       }
 
+      const canonicalUrl = buildCanonicalAppPageUrl(finalApp, {
+        preferPathShortLink: serverSynced,
+        serverOnline: serverSynced,
+      });
+
       setUploadProgress(100);
       setUploading(false);
-      setLastSavedBanner({ app: finalApp, shareUrl, isUpdate, cloudSyncWarning });
+      setLastSavedBanner({
+        app: finalApp,
+        canonicalUrl,
+        shareUrl,
+        isUpdate,
+        cloudSyncWarning,
+      });
       resetFormFields();
       onAppSaved(finalApp, isUpdate);
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -654,7 +712,6 @@ export function UploadStudioView({
               isSignedApk: extracted?.isSignedApk,
               signatureScheme: extracted?.signatureScheme,
               apkSha256: extracted?.apkSha256,
-              externalApkUrl: trimmedExternalUrl,
               permissionsCount: extracted?.permissionsCount,
               owner: user,
             })
@@ -678,7 +735,6 @@ export function UploadStudioView({
               isSignedApk: extracted?.isSignedApk,
               signatureScheme: extracted?.signatureScheme,
               apkSha256: extracted?.apkSha256,
-              externalApkUrl: trimmedExternalUrl || undefined,
               permissionsCount: extracted?.permissionsCount || 0,
               owner: user,
             });
@@ -696,10 +752,12 @@ export function UploadStudioView({
     const xhr = new XMLHttpRequest();
     xhr.open(
       editingApp ? 'PUT' : 'POST',
-      editingApp ? `./api/apps/${encodeURIComponent(editingApp.id)}` : './api/apps'
+      editingApp
+        ? resolveStorePath(`api/apps/${encodeURIComponent(editingApp.id)}`)
+        : resolveStorePath('api/apps')
     );
     xhr.withCredentials = true;
-    xhr.setRequestHeader('X-Requested-With', 'Play55');
+    xhr.setRequestHeader('X-Requested-With', 'OmranPlayStore');
     if (idToken) {
       xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
     }
@@ -791,10 +849,10 @@ export function UploadStudioView({
               <ShieldCheck className="w-6 h-6" />
             </div>
             <h1 className="font-display text-2xl font-bold text-[#202124]">
-              حساب المطور
+              تسجيل الدخول إلى {STORE_NAME}
             </h1>
             <p className="text-sm text-[#5F6368] leading-relaxed">
-              سجّل دخولك أو أنشئ حساب مطور بالاسم والبريد الإلكتروني وكلمة المرور لرفع ملفات APK وإدارة تطبيقاتك.
+              سجّل دخولك أو أنشئ حساب مطور لرفع تطبيقات APK وإدارة الصور الترويجية والروابط القصيرة.
             </p>
           </div>
 
@@ -857,10 +915,11 @@ export function UploadStudioView({
                   id="dev-auth-email"
                   type="email"
                   dir="ltr"
+                  autoComplete="email"
                   required
                   value={authEmail}
                   onChange={(e) => setAuthEmail(e.target.value)}
-                  placeholder="developer@example.com"
+                  placeholder="name@example.com"
                   className="w-full pr-10 pl-3.5 py-2.5 text-sm bg-white border border-[#DADCE0] rounded-xl focus:outline-none focus:border-[#01875F]"
                 />
               </div>
@@ -876,6 +935,7 @@ export function UploadStudioView({
                   id="dev-auth-password"
                   type="password"
                   dir="ltr"
+                  autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
                   required
                   minLength={8}
                   maxLength={128}
@@ -913,41 +973,78 @@ export function UploadStudioView({
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void onGoogleSignIn()}
-            className="w-full inline-flex items-center justify-center gap-3 px-6 py-3 text-sm font-semibold text-[#202124] bg-white hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-xl transition-colors"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="#4285F4"
-                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-              />
-            </svg>
-            <span>تسجيل الدخول بحساب جوجل</span>
-          </button>
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => void onGoogleSignIn()}
+              className="w-full inline-flex items-center justify-center gap-3 px-6 py-3 text-sm font-semibold text-[#202124] bg-white hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-xl transition-colors"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                />
+              </svg>
+              <span>تسجيل الدخول بحساب جوجل</span>
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
-  const myApps = apps.filter((a) => a.ownerUid === user.uid);
+  const isAdmin = isAdminUser(user);
+  const myApps = isAdmin ? apps : apps.filter((a) => a.ownerUid === user.uid);
+
+  const handleDashboardDelete = async (targetApp: StoreApp) => {
+    setDeletingId(targetApp.id);
+    let deletedAnywhere = false;
+    try {
+      const token = await getAuthToken();
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'OmranPlayStore',
+      };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(resolveStorePath(`api/apps/${encodeURIComponent(targetApp.id)}`), {
+        method: 'DELETE',
+        credentials: 'include',
+        headers,
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        deletedAnywhere = true;
+      }
+    } catch {
+      // Backend unavailable
+    }
+    const deletedCloud = await cloudDeleteApp(targetApp.id).catch(() => false);
+    const deletedLocal = await localDeleteApp(targetApp.id, user.uid, user.email).catch(() => false);
+    setDeletingId(null);
+    setConfirmDeleteId(null);
+    if (deletedAnywhere || deletedCloud || deletedLocal) {
+      if (editingApp?.id === targetApp.id) {
+        onCancelEdit();
+        resetFormFields();
+      }
+      onAppDeleted?.(targetApp.id);
+    }
+  };
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-      {/* Authenticated Developer Identity Bar */}
+      {/* Authenticated Developer / Admin Identity Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 p-4 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl">
         <div className="flex items-center gap-3 min-w-0">
           {user.photoURL ? (
@@ -963,9 +1060,16 @@ export function UploadStudioView({
             </div>
           )}
           <div className="min-w-0">
-            <p className="text-sm font-bold text-[#202124] truncate">
-              {user.displayName || 'مطور موثّق'}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-bold text-[#202124] truncate">
+                {user.displayName || 'مطور موثّق'}
+              </p>
+              {isAdmin && (
+                <span className="text-[10px] font-bold text-[#01875F] bg-[#E6F4EA] px-2 py-0.5 rounded-md">
+                  مدير {STORE_NAME}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-[#5F6368] truncate" dir="ltr">
               {user.email}
             </p>
@@ -982,7 +1086,7 @@ export function UploadStudioView({
         </button>
       </div>
 
-      {/* Post-Publish / Post-Update Short Link With Embedded App Image Banner */}
+      {/* Post-Publish / Post-Update Store Link Banner */}
       {lastSavedBanner && (
         <section className="p-5 bg-[#E6F4EA] border border-[#01875F]/30 rounded-2xl space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -990,8 +1094,8 @@ export function UploadStudioView({
               <CheckCircle2 className="w-5 h-5 shrink-0" />
               <span>
                 {lastSavedBanner.isUpdate
-                  ? `تم تحديث تطبيق «${lastSavedBanner.app.name}» إلى الإصدار v${lastSavedBanner.app.versionName} مع الحفاظ على نفس الرابط القصير!`
-                  : `تم نشر تطبيق «${lastSavedBanner.app.name}» وإنشاء رابطه القصير مع صورة التطبيق تلقائياً!`}
+                  ? `تم تحديث تطبيق «${lastSavedBanner.app.name}» إلى الإصدار v${lastSavedBanner.app.versionName} مع الحفاظ على نفس الرابط الدائم!`
+                  : `تم رفع وحفظ ملف APK لتطبيق «${lastSavedBanner.app.name}» على مساحة تخزين المتجر وإنشاء روابطه الخاصة تلقائياً!`}
               </span>
             </div>
             <button
@@ -1004,66 +1108,99 @@ export function UploadStudioView({
             </button>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 bg-white border border-[#01875F]/20 rounded-xl">
-            <div className="flex items-center gap-3 min-w-0">
-              <AppIcon
-                src={lastSavedBanner.app.iconUrl}
-                alt={lastSavedBanner.app.name}
-                className="w-11 h-11 rounded-xl shrink-0"
-              />
-              <div className="min-w-0 space-y-0.5">
-                <p className="text-xs font-bold text-[#202124] truncate">
-                  {lastSavedBanner.app.name} · v{lastSavedBanner.app.versionName}
-                </p>
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <Link2 className="w-3.5 h-3.5 text-[#01875F] shrink-0" />
-                  <code className="text-xs font-mono text-[#5F6368] truncate" dir="ltr">
-                    {lastSavedBanner.shareUrl}
-                  </code>
+          <div className="p-3.5 bg-white border border-[#01875F]/20 rounded-xl space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <AppIcon
+                  src={lastSavedBanner.app.iconUrl}
+                  alt={lastSavedBanner.app.name}
+                  className="w-11 h-11 rounded-xl shrink-0"
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-xs font-bold text-[#202124] truncate">
+                    {lastSavedBanner.app.name} · v{lastSavedBanner.app.versionName} ·{' '}
+                    <span dir="ltr">{lastSavedBanner.app.sizeMB.toFixed(1)} MB</span>
+                  </p>
+                  <p className="text-[11px] font-medium text-[#01875F] inline-flex items-center gap-1">
+                    <HardDrive className="w-3 h-3" />
+                    <span>ملف APK مستضاف ومخزن مباشرة على خوادم {STORE_NAME}</span>
+                  </p>
                 </div>
               </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(lastSavedBanner.shareUrl);
-                    setCopiedAppId(lastSavedBanner.app.id);
-                    window.setTimeout(() => {
-                      setCopiedAppId((prev) => (prev === lastSavedBanner.app.id ? null : prev));
-                    }, 2500);
-                  } catch {
-                    setCopiedAppId(null);
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#01875F] bg-[#E6F4EA] hover:bg-[#D5ECD9] rounded-lg transition-colors"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span>{copiedAppId === lastSavedBanner.app.id ? 'تم نسخ الرابط' : 'نسخ الرابط القصير'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleShareAppWithImage(lastSavedBanner.app, lastSavedBanner.shareUrl)
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0B57D0] bg-[#E8F0FE] hover:bg-[#D2E3FC] rounded-lg transition-colors"
-              >
-                <Share2 className="w-3.5 h-3.5" />
-                <span>
-                  {sharedStatus?.id === lastSavedBanner.app.id
-                    ? sharedStatus.text
-                    : 'مشاركة مع الصورة'}
-                </span>
-              </button>
               <button
                 type="button"
                 onClick={() => onOpenApp(lastSavedBanner.app.id)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-lg transition-colors"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-lg transition-colors shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>فتح صفحة التطبيق</span>
               </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-[#F1F3F4]">
+              <div className="flex items-center justify-between gap-2 p-2.5 bg-[#F8F9FA] rounded-lg min-w-0">
+                <div className="min-w-0">
+                  <span className="block text-[10px] font-semibold text-[#5F6368]">
+                    الرابط الدائم لصفحة التطبيق داخل المتجر:
+                  </span>
+                  <code className="block text-[11px] font-mono text-[#202124] truncate" dir="ltr">
+                    {lastSavedBanner.canonicalUrl}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopyCanonicalLink(lastSavedBanner.app, lastSavedBanner.canonicalUrl)
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#01875F] bg-[#E6F4EA] hover:bg-[#D5ECD9] rounded-md shrink-0"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>{copiedCanonicalId === lastSavedBanner.app.id ? 'تم النسخ' : 'نسخ الدائم'}</span>
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 p-2.5 bg-[#F8F9FA] rounded-lg min-w-0">
+                <div className="min-w-0">
+                  <span className="block text-[10px] font-semibold text-[#5F6368]">
+                    الرابط القصير مع صورة المعاينة:
+                  </span>
+                  <code className="block text-[11px] font-mono text-[#202124] truncate" dir="ltr">
+                    {lastSavedBanner.shareUrl}
+                  </code>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(lastSavedBanner.shareUrl);
+                        setCopiedAppId(lastSavedBanner.app.id);
+                        window.setTimeout(() => {
+                          setCopiedAppId((prev) =>
+                            prev === lastSavedBanner.app.id ? null : prev
+                          );
+                        }, 2500);
+                      } catch {
+                        setCopiedAppId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#01875F] bg-[#E6F4EA] hover:bg-[#D5ECD9] rounded-md"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{copiedAppId === lastSavedBanner.app.id ? 'تم النسخ' : 'نسخ القصير'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleShareAppWithImage(lastSavedBanner.app, lastSavedBanner.shareUrl)
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#0B57D0] bg-[#E8F0FE] hover:bg-[#D2E3FC] rounded-md"
+                  >
+                    <Share2 className="w-3 h-3" />
+                    <span>مشاركة</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1072,121 +1209,261 @@ export function UploadStudioView({
               {lastSavedBanner.cloudSyncWarning}
             </p>
           )}
-
-          {!lastSavedBanner.app.syncedToCloud &&
-            !lastSavedBanner.app.serverSynced &&
-            !lastSavedBanner.cloudSyncWarning && (
-              <p className="text-[11px] text-[#016E4D] leading-relaxed">
-                هذا الرابط المضغوط يضمّ صورة التطبيق وبياناته تلقائياً عند الإرسال. ولإنتاج رابط قصير للغاية (<code dir="ltr">?s=...</code>) مع معاينة صورة فورية في كل التطبيقات، سجّل الدخول بحساب جوجل.
-              </p>
-            )}
         </section>
       )}
 
-      {/* Developer Dashboard: My Published Apps & Independent Short Links */}
+      {/* Developer / Admin Dashboard: Hosted Apps, Share Links & Version Management */}
       <section className="p-5 bg-white border border-[#E8EAED] rounded-2xl space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-display text-lg font-bold text-[#202124]">
-              لوحة تحكم المطور — تطبيقاتي وروابطها القصيرة
+              {isAdmin
+                ? `لوحة تحكم ${STORE_NAME} — إدارة التطبيقات المستضافة وإصداراتها`
+                : 'لوحة تحكم المطور — تطبيقاتي المستضافة وروابط المشاركة'}
             </h2>
             <p className="text-xs text-[#5F6368]">
-              لكل تطبيق رابط قصير دائم مرفق بصورته لا يتغير عند تحديث الإصدار؛ شاركه ليظهر للمستلمين بالصورة ويفتح التطبيق مباشرة.
+              يُحفظ كل ملف APK مباشرة على مساحة تخزين المتجر مع رابط دائم ورابط قصير لا يتغيران عند رفع أي إصدار جديد.
             </p>
           </div>
           <span className="text-xs font-semibold text-[#01875F] bg-[#E6F4EA] px-3 py-1 rounded-lg tabular-nums">
-            {myApps.length} تطبيق منشور
+            {myApps.length} تطبيق مستضاف
           </span>
         </div>
 
         {myApps.length === 0 ? (
           <p className="text-xs text-[#5F6368] py-4 text-center bg-[#F8F9FA] rounded-xl">
-            لم تنشر أي تطبيقات بعد. ارفع ملف APK في النموذج أدناه ليظهر رابطه القصير هنا تلقائياً.
+            لا توجد تطبيقات منشورة بعد. ارفع ملف APK في النموذج أدناه لحفظه على مساحة تخزين المتجر وإنشاء روابطه تلقائياً.
           </p>
         ) : (
           <div className="divide-y divide-[#E8EAED]">
             {myApps.map((item) => {
-              const appLink = buildPermanentAppShareUrl(item, {
-                preferPathShortLink: serverOnline || Boolean(item.serverSynced),
+              const isHostedServer = Boolean(item.serverSynced || serverOnline);
+              const canonicalLink = buildCanonicalAppPageUrl(item, {
+                preferPathShortLink: isHostedServer,
+                serverOnline: isHostedServer,
+              });
+              const shortLink = buildPermanentAppShareUrl(item, {
+                preferPathShortLink: isHostedServer,
                 serverOnline,
               });
               const isEditingThis = editingApp?.id === item.id;
-              const isCloudOrServer = Boolean(item.syncedToCloud || item.serverSynced || serverOnline);
+              const isConfirmingDel = confirmDeleteId === item.id;
+              const isDeletingThis = deletingId === item.id;
+              const versionsExpanded = expandedVersionsId === item.id;
+              const versionRows: AppVersionRecord[] =
+                item.versionHistory && item.versionHistory.length > 0
+                  ? item.versionHistory
+                  : [
+                      {
+                        id: item.id,
+                        versionName: item.versionName,
+                        versionCode: item.versionCode,
+                        sizeMB: item.sizeMB,
+                        apkFilename: item.apkFilename || `${item.packageName}.apk`,
+                        apkSha256: item.apkSha256,
+                        whatsNew: item.whatsNew,
+                        releasedAt: item.updatedAt || item.createdAt,
+                      },
+                    ];
+
               return (
                 <div
                   key={item.id}
-                  className={`py-4 first:pt-2 last:pb-1 flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
+                  className={`py-4 first:pt-2 last:pb-1 space-y-3 ${
                     isEditingThis ? 'bg-[#E6F4EA]/35 -mx-3 px-3 rounded-xl' : ''
                   }`}
                 >
-                  <div className="flex items-start gap-3 min-w-0">
-                    <AppIcon src={item.iconUrl} alt={item.name} className="w-12 h-12 rounded-xl shrink-0" />
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-display text-sm font-bold text-[#202124] truncate">
-                          {item.name}
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <AppIcon src={item.iconUrl} alt={item.name} className="w-12 h-12 rounded-xl shrink-0" />
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-display text-sm font-bold text-[#202124] truncate">
+                            {item.name}
+                          </span>
+                          <span className="text-[11px] font-mono bg-[#F1F3F4] text-[#202124] px-2 py-0.5 rounded-md" dir="ltr">
+                            v{item.versionName}
+                          </span>
+                          <span className="text-[11px] text-[#5F6368] tabular-nums" dir="ltr">
+                            {item.sizeMB.toFixed(1)} MB
+                          </span>
+                          <span className="text-[11px] text-[#5F6368] tabular-nums">
+                            {item.downloads} تثبيت · {item.reviewCount} تقييم
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-md inline-flex items-center gap-1 ${
+                              isHostedServer || item.hostedOnStore
+                                ? 'bg-[#E6F4EA] text-[#01875F]'
+                                : 'bg-amber-50 text-amber-700'
+                            }`}
+                          >
+                            <HardDrive className="w-3 h-3" />
+                            <span>
+                              {isHostedServer ? 'مستضاف على خوادم المتجر' : 'محفوظ في ذاكرة المتصفح'}
+                            </span>
+                          </span>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1.5 text-xs text-[#5F6368] min-w-0">
+                            <Link2 className="w-3.5 h-3.5 text-[#01875F] shrink-0" />
+                            <span className="text-[10px] font-semibold text-[#3C4043] shrink-0">
+                              الرابط الدائم:
+                            </span>
+                            <code className="font-mono text-[11px] truncate text-[#202124]" dir="ltr">
+                              {canonicalLink}
+                            </code>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-xs text-[#5F6368] min-w-0">
+                            <Share2 className="w-3.5 h-3.5 text-[#0B57D0] shrink-0" />
+                            <span className="text-[10px] font-semibold text-[#3C4043] shrink-0">
+                              القصير:
+                            </span>
+                            <code className="font-mono text-[11px] truncate" dir="ltr">
+                              {shortLink}
+                            </code>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCanonicalLink(item, canonicalLink)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-lg transition-colors"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-[#01875F]" />
+                        <span>{copiedCanonicalId === item.id ? 'تم النسخ' : 'نسخ الدائم'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyAppLink(item)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-lg transition-colors"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-[#0B57D0]" />
+                        <span>{copiedAppId === item.id ? 'تم النسخ' : 'نسخ القصير'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleShareAppWithImage(item)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B57D0] bg-[#E8F0FE] hover:bg-[#D2E3FC] border border-[#D2E3FC] rounded-lg transition-colors"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>
+                          {sharedStatus?.id === item.id ? sharedStatus.text : 'مشاركة + صورة'}
                         </span>
-                        <span className="text-[11px] font-mono bg-[#F1F3F4] text-[#202124] px-2 py-0.5 rounded-md" dir="ltr">
-                          v{item.versionName}
-                        </span>
-                        <span className="text-[11px] text-[#5F6368] tabular-nums">
-                          {item.downloads} تثبيت
-                        </span>
-                        <span
-                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
-                            isCloudOrServer
-                              ? 'bg-[#E6F4EA] text-[#01875F]'
-                              : 'bg-amber-50 text-amber-700'
-                          }`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedVersionsId((prev) => (prev === item.id ? null : item.id))
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-lg transition-colors"
+                      >
+                        <History className="w-3.5 h-3.5 text-[#5F6368]" />
+                        <span>الإصدارات ({versionRows.length})</span>
+                        {versionsExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenApp(item.id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-lg transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-[#5F6368]" />
+                        <span>صفحة التطبيق</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onStartEdit(item)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-lg transition-colors"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>{isEditingThis ? 'جاري التحديث...' : 'رفع تحديث'}</span>
+                      </button>
+                      {!isConfirmingDel ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(item.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#5F6368] hover:text-red-600 bg-white border border-[#E8EAED] rounded-lg transition-colors"
+                          title="حذف التطبيق"
                         >
-                          {isCloudOrServer ? 'رابط قصير مع صورة' : 'رابط مضغوط بالصورة'}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-xs text-[#5F6368] min-w-0">
-                        <Link2 className="w-3.5 h-3.5 text-[#01875F] shrink-0" />
-                        <code className="font-mono text-[11px] truncate" dir="ltr">
-                          {appLink}
-                        </code>
-                      </div>
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>حذف</span>
+                        </button>
+                      ) : (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isDeletingThis}
+                            onClick={() => void handleDashboardDelete(item)}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg"
+                          >
+                            {isDeletingThis ? 'جاري الحذف...' : 'تأكيد'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2 py-1.5 text-xs text-[#5F6368]"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyAppLink(item)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-lg transition-colors"
-                    >
-                      <Copy className="w-3.5 h-3.5 text-[#01875F]" />
-                      <span>{copiedAppId === item.id ? 'تم النسخ' : 'نسخ القصير'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleShareAppWithImage(item)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B57D0] bg-[#E8F0FE] hover:bg-[#D2E3FC] border border-[#D2E3FC] rounded-lg transition-colors"
-                    >
-                      <Share2 className="w-3.5 h-3.5" />
-                      <span>
-                        {sharedStatus?.id === item.id ? sharedStatus.text : 'مشاركة مع الصورة'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenApp(item.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-lg transition-colors"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5 text-[#5F6368]" />
-                      <span>عرض الصفحة</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onStartEdit(item)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-lg transition-colors"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>{isEditingThis ? 'جاري التحديث...' : 'تحديث الإصدار'}</span>
-                    </button>
-                  </div>
+                  {versionsExpanded && (
+                    <div className="p-3.5 bg-[#F8F9FA] border border-[#E8EAED] rounded-xl space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#202124]">
+                          إدارة الإصدارات المستضافة لتطبيق «{item.name}»
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onStartEdit(item)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#01875F] hover:underline"
+                        >
+                          <Upload className="w-3 h-3" />
+                          <span>رفع إصدار APK جديد (تحديث بنفس الرابط الدائم)</span>
+                        </button>
+                      </div>
+                      <div className="space-y-2">
+                        {versionRows.map((ver, idx) => (
+                          <div
+                            key={`${ver.id}-${idx}`}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 bg-white border border-[#E8EAED] rounded-lg text-xs"
+                          >
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono font-bold text-[#202124]" dir="ltr">
+                                  v{ver.versionName} ({ver.versionCode})
+                                </span>
+                                {idx === 0 && (
+                                  <span className="text-[10px] font-semibold bg-[#E6F4EA] text-[#01875F] px-2 py-0.5 rounded-md">
+                                    الإصدار الحالي المُوزَّع
+                                  </span>
+                                )}
+                                <span className="text-[11px] text-[#5F6368] tabular-nums" dir="ltr">
+                                  {ver.sizeMB.toFixed(1)} MB
+                                </span>
+                              </div>
+                              {ver.whatsNew && (
+                                <p className="text-[11px] text-[#5F6368] truncate">{ver.whatsNew}</p>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[#5F6368] shrink-0 text-left" dir="ltr">
+                              {ver.releasedAt.slice(0, 10)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1416,7 +1693,7 @@ export function UploadStudioView({
                                   className="mt-0.5 accent-[#01875F]"
                                 />
                                 <span>
-                                  <strong>توقيع الحزمة تلقائياً على الخادم بمفتاح Play55 (RSA-2048 v1)</strong> ليقبلها مُثبّت Android.
+                                  <strong>توقيع الحزمة تلقائياً على الخادم بمفتاح {STORE_NAME} (RSA-2048 v1)</strong> ليقبلها مُثبّت Android.
                                   <span className="block text-[#5F6368] mt-0.5">
                                     ملاحظة تقنية: أندرويد لا يعتمد شهادات موثوقة عالمياً لملفات APK؛ لذا يزول تنبيه Chrome تدريجياً مع استقرار النطاق والسمعة عبر HTTPS وليس عبر التوقيع وحده.
                                   </span>
@@ -1439,15 +1716,15 @@ export function UploadStudioView({
           )}
         </section>
 
-        {/* Step 2: Promotional Screenshots */}
+        {/* Step 2: Promotional & Visual Guide Screenshots */}
         <section className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="font-display text-lg font-bold text-[#202124]">
-                2. الصور الترويجية للتطبيق
+                2. الصور الترويجية والتوجيهية للتطبيق
               </h2>
               <p className="text-xs text-[#5F6368]">
-                أضف لقطات شاشة أو صوراً ترويجية عالية الجودة (حتى 8 صور) لعرضها في صفحة التطبيق.
+                أضف لقطات شاشة أو صوراً توجيهية للمستخدمين (حتى 8 صور) لعرضها في صفحة التطبيق وروابط المشاركة.
               </p>
             </div>
             <button
@@ -1468,8 +1745,31 @@ export function UploadStudioView({
             />
           </div>
 
-          {screenshots.length > 0 ? (
+          {existingScreenshots.length > 0 || screenshots.length > 0 ? (
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              {existingScreenshots.map((shotUrl, idx) => (
+                <div
+                  key={`existing-${idx}`}
+                  className="relative group aspect-video rounded-xl overflow-hidden border border-[#E8EAED] bg-[#F8F9FA]"
+                >
+                  <img
+                    src={resolveAssetUrl(shotUrl)}
+                    alt={`صورة ترويجية حالية ${idx + 1}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExistingScreenshots((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                    aria-label="إزالة الصورة"
+                    className="absolute top-2 left-2 p-1 bg-black/65 hover:bg-red-600 text-white rounded-full transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
               {screenshots.map((shot) => (
                 <div
                   key={shot.id}
@@ -1497,7 +1797,7 @@ export function UploadStudioView({
               onClick={() => screenshotsInputRef.current?.click()}
               className="w-full py-8 border border-dashed border-[#DADCE0] rounded-2xl text-xs text-[#5F6368] hover:border-[#01875F]/60 hover:bg-[#F8F9FA] transition-colors"
             >
-              اضغط هنا لاختيار صور ترويجية من جهازك
+              اضغط هنا لاختيار صور ترويجية وتوجيهية من جهازك
             </button>
           )}
         </section>
@@ -1648,22 +1948,16 @@ export function UploadStudioView({
             />
           </div>
 
-          <div>
-            <label htmlFor="app-external-apk" className="block text-xs font-semibold text-[#3C4043] mb-1.5">
-              رابط استضافة APK مباشر عبر HTTPS (اختياري — للتوزيع عبر خادم/CDN موثوق)
-            </label>
-            <input
-              id="app-external-apk"
-              type="url"
-              dir="ltr"
-              value={externalApkUrl}
-              onChange={(e) => setExternalApkUrl(e.target.value)}
-              placeholder="https://github.com/user/repo/releases/download/v1.2/app.apk"
-              className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-[#DADCE0] rounded-xl focus:outline-none focus:border-[#01875F]"
-            />
-            <p className="mt-1.5 text-[11px] text-[#5F6368] leading-relaxed">
-              يُفضّل إضافة رابط HTTPS مباشر عند النشر على استضافة ثابتة لضمان عدم التنزيل عبر ذاكرة المتصفح المؤقتة (Blob) وإمكانية التنزيل من أي جهاز برابط موثوق.
-            </p>
+          <div className="p-4 bg-[#E6F4EA]/60 border border-[#01875F]/20 rounded-xl flex items-start gap-3">
+            <HardDrive className="w-5 h-5 text-[#01875F] shrink-0 mt-0.5" />
+            <div className="space-y-1 text-xs">
+              <p className="font-bold text-[#016E4D]">
+                استضافة وتوزيع مستقل بالكامل على خوادم {STORE_NAME}
+              </p>
+              <p className="text-[#3C4043] leading-relaxed">
+                يُرفع ملف APK الفعلي ويُخزَّن مباشرة على مساحة التخزين الخاصة بالمتجر مع إنشاء رابط خاص ودائم للتطبيق على نفس نطاق المتجر دون أي تحويل أو اعتماد على مواقع خارجية. وعند رفع تحديث جديد يُحفظ الإصدار الجديد في السجل ويحصل الزوار على أحدث نسخة تلقائياً من نفس الرابط.
+              </p>
+            </div>
           </div>
         </section>
 

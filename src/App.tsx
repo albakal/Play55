@@ -6,7 +6,6 @@ import {
   Download,
   RefreshCw,
   Search,
-  Smartphone,
   Star,
   Upload,
 } from 'lucide-react';
@@ -34,8 +33,15 @@ import {
   FALLBACK_APPS,
 } from './catalog/fallbackStore.ts';
 import {
+  LEGACY_DEMO_APP_IDS,
+  STORE_NAME,
+  isAdminEmail,
+} from './config/storeConfig.ts';
+import {
   localClearSession,
   localGetAppDetail,
+  localGetAppReviews,
+  localGetAppStatsOverlay,
   localGetSession,
   localListApps,
   localLoginDeveloper,
@@ -56,16 +62,13 @@ import {
   FALLBACK_APP_IDS,
   generateShortCodeForAppId,
   getAppBasePathname,
+  resolveStorePath,
 } from './utils/shareLink.ts';
-import {
-  openApkInAndroidInstaller,
-  runDirectApkInstall,
-} from './utils/apkInstaller.ts';
-import type { CompletedInstallArtifact } from './utils/apkInstaller.ts';
 import { StoreHeader } from './components/StoreHeader.tsx';
 import type { NavTab } from './components/StoreHeader.tsx';
 import { AppIcon } from './components/AppIcon.tsx';
 import { AppDetailView } from './components/AppDetailView.tsx';
+import { DirectInstallModal } from './components/DirectInstallModal.tsx';
 import { UploadStudioView } from './components/UploadStudioView.tsx';
 
 const CATEGORIES: Array<'الكل' | AppCategory> = [
@@ -105,15 +108,7 @@ export default function App() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const [quickInstallingId, setQuickInstallingId] = useState<string | null>(null);
-  const [quickInstallPercent, setQuickInstallPercent] = useState<number>(0);
-  const [quickInstalledId, setQuickInstalledId] = useState<string | null>(null);
-  const [quickInstallError, setQuickInstallError] = useState<string | null>(null);
-  const [quickReadyArtifact, setQuickReadyArtifact] = useState<{
-    appId: string;
-    appName: string;
-    artifact: CompletedInstallArtifact;
-  } | null>(null);
+  const [activeInstallApp, setActiveInstallApp] = useState<StoreApp | null>(null);
   const [downloadHistory, setDownloadHistory] = useState<Record<string, DownloadedAppRecord>>(() =>
     getDownloadedAppsMap()
   );
@@ -136,14 +131,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    return () => {
-      if (quickReadyArtifact?.artifact.blobUrl) {
-        URL.revokeObjectURL(quickReadyArtifact.artifact.blobUrl);
-      }
-    };
-  }, [quickReadyArtifact]);
-
-  useEffect(() => {
     let active = true;
     const timer = window.setTimeout(() => {
       if (active) setAuthLoading(false);
@@ -151,22 +138,30 @@ export default function App() {
 
     const restoreManualOrLocalSession = async () => {
       try {
-        const res = await fetch('./api/auth/me', {
+        const res = await fetch(resolveStorePath('api/auth/me'), {
           credentials: 'include',
         });
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data = (await res.json()) as { user?: DeveloperSessionUser };
           if (active && data.user) {
-            setCurrentUser((prev) => prev || data.user || null);
+            const normalizedUser: DeveloperSessionUser = {
+              ...data.user,
+              isAdmin: Boolean(data.user.isAdmin || isAdminEmail(data.user.email)),
+            };
+            setCurrentUser((prev) => prev || normalizedUser);
             setAuthLoading(false);
             return;
           }
         } else if (!contentType.includes('application/json') || res.status === 404 || res.status === 405) {
           const localSess = await localGetSession();
           if (active && localSess) {
+            const normalizedLocal: DeveloperSessionUser = {
+              ...localSess.user,
+              isAdmin: Boolean(localSess.user.isAdmin || isAdminEmail(localSess.user.email)),
+            };
             setManualToken(localSess.token);
-            setCurrentUser((prev) => prev || localSess.user);
+            setCurrentUser((prev) => prev || normalizedLocal);
             setAuthLoading(false);
             return;
           }
@@ -174,8 +169,12 @@ export default function App() {
       } catch {
         const localSess = await localGetSession().catch(() => null);
         if (active && localSess) {
+          const normalizedLocal: DeveloperSessionUser = {
+            ...localSess.user,
+            isAdmin: Boolean(localSess.user.isAdmin || isAdminEmail(localSess.user.email)),
+          };
           setManualToken(localSess.token);
-          setCurrentUser((prev) => prev || localSess.user);
+          setCurrentUser((prev) => prev || normalizedLocal);
         }
       } finally {
         if (active) setAuthLoading(false);
@@ -195,6 +194,7 @@ export default function App() {
           email: fbUser.email || '',
           photoURL: fbUser.photoURL,
           provider: 'google',
+          isAdmin: isAdminEmail(fbUser.email),
         });
         void syncDeveloperProfile(fbUser).catch(() => {
           // Handled inside syncDeveloperProfile error logging
@@ -248,15 +248,16 @@ export default function App() {
     password: string;
   }) => {
     setAuthError(null);
-    const endpoint =
-      params.mode === 'register' ? './api/auth/register' : './api/auth/login';
+    const endpoint = resolveStorePath(
+      params.mode === 'register' ? 'api/auth/register' : 'api/auth/login'
+    );
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'Play55',
+          'X-Requested-With': 'OmranPlayStore',
         },
         body: JSON.stringify({
           name: params.name,
@@ -279,16 +280,19 @@ export default function App() {
         return;
       }
       setManualToken(data.token);
-      setCurrentUser(data.user);
+      setCurrentUser({
+        ...data.user,
+        isAdmin: Boolean(data.user.isAdmin || isAdminEmail(data.user.email)),
+      });
     } catch {
       await runLocalManualAuth(params);
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (loginHint?: string) => {
     setAuthError(null);
     try {
-      await signInWithGoogle();
+      await signInWithGoogle(loginHint);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       const code = (err as { code?: string })?.code || '';
@@ -313,10 +317,10 @@ export default function App() {
     setManualToken(null);
     setCurrentUser(null);
     setEditingApp(null);
-    await fetch('./api/auth/logout', {
+    await fetch(resolveStorePath('api/auth/logout'), {
       method: 'POST',
       credentials: 'include',
-      headers: { 'X-Requested-With': 'Play55' },
+      headers: { 'X-Requested-With': 'OmranPlayStore' },
     }).catch(() => {});
     await localClearSession().catch(() => {});
     await signOutDeveloper().catch(() => {});
@@ -354,9 +358,12 @@ export default function App() {
   const mergeAppLists = useCallback((primary: StoreApp[], secondary: StoreApp[]): StoreApp[] => {
     const merged = new Map<string, StoreApp>();
     for (const item of primary) {
-      merged.set(item.id, item);
+      if (!LEGACY_DEMO_APP_IDS.has(item.id)) {
+        merged.set(item.id, item);
+      }
     }
     for (const item of secondary) {
+      if (LEGACY_DEMO_APP_IDS.has(item.id)) continue;
       const existing = merged.get(item.id);
       if (!existing) {
         merged.set(item.id, item);
@@ -386,15 +393,51 @@ export default function App() {
           ? newer.screenshots
           : older.screenshots;
 
+        const statsWinner =
+          (older.reviewCount || 0) > (newer.reviewCount || 0) ? older : newer;
+
+        const bestVersions =
+          (newer.versionHistory?.length || 0) >= (older.versionHistory?.length || 0)
+            ? newer.versionHistory
+            : older.versionHistory;
+
         merged.set(item.id, {
           ...newer,
           iconUrl: bestIconUrl,
           screenshots: bestScreenshots,
+          hostedOnStore: Boolean(
+            newer.hostedOnStore || older.hostedOnStore || newer.hasCustomApk || older.hasCustomApk
+          ),
+          ...(bestVersions ? { versionHistory: bestVersions } : {}),
+          downloads: Math.max(newer.downloads || 0, older.downloads || 0),
+          averageRating: statsWinner.averageRating,
+          reviewCount: statsWinner.reviewCount,
+          ratingDistribution: statsWinner.ratingDistribution,
           syncedToCloud: Boolean(existing.syncedToCloud || item.syncedToCloud),
         });
       }
     }
     return Array.from(merged.values());
+  }, []);
+
+  const applyLocalStatsOverlayList = useCallback(async (list: StoreApp[]): Promise<StoreApp[]> => {
+    return await Promise.all(
+      list.map(async (item) => {
+        const patch = await localGetAppStatsOverlay(item.id).catch(() => null);
+        if (!patch) return item;
+        const nextDownloads = Math.max(item.downloads || 0, patch.downloads || 0);
+        if ((patch.reviewCount || 0) > (item.reviewCount || 0)) {
+          return {
+            ...item,
+            downloads: nextDownloads,
+            averageRating: patch.averageRating ?? item.averageRating,
+            reviewCount: patch.reviewCount ?? item.reviewCount,
+            ratingDistribution: patch.ratingDistribution ?? item.ratingDistribution,
+          };
+        }
+        return { ...item, downloads: nextDownloads };
+      })
+    );
   }, []);
 
   const fetchApps = useCallback(async () => {
@@ -406,7 +449,7 @@ export default function App() {
     const cloudPromise = cloudListApps().catch(() => [] as StoreApp[]);
 
     try {
-      const res = await fetch(`./api/apps?sort=${encodeURIComponent(sort)}`);
+      const res = await fetch(resolveStorePath(`api/apps?sort=${encodeURIComponent(sort)}`));
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
         throw new Error('Static fallback');
@@ -420,7 +463,8 @@ export default function App() {
         serverSynced: true,
         syncedToCloud: FALLBACK_APP_IDS.has(a.id) || cloudIds.has(a.id) || Boolean(a.syncedToCloud),
       }));
-      setApps(sortCatalogApps(mergeAppLists(backendApps, cloudApps), sort));
+      const overlaid = await applyLocalStatsOverlayList(mergeAppLists(backendApps, cloudApps));
+      setApps(sortCatalogApps(overlaid, sort));
     } catch {
       setServerOnline(false);
       try {
@@ -428,15 +472,17 @@ export default function App() {
           localListApps(sort),
           cloudPromise,
         ]);
-        setApps(sortCatalogApps(mergeAppLists(localApps, cloudApps), sort));
+        const overlaid = await applyLocalStatsOverlayList(mergeAppLists(localApps, cloudApps));
+        setApps(sortCatalogApps(overlaid, sort));
       } catch {
         const cloudApps = await cloudPromise;
-        setApps(sortCatalogApps(mergeAppLists(FALLBACK_APPS, cloudApps), sort));
+        const overlaid = await applyLocalStatsOverlayList(mergeAppLists(FALLBACK_APPS, cloudApps));
+        setApps(sortCatalogApps(overlaid, sort));
       }
     } finally {
       setLoading(false);
     }
-  }, [activeTab, mergeAppLists, sortCatalogApps]);
+  }, [activeTab, applyLocalStatsOverlayList, mergeAppLists, sortCatalogApps]);
 
   useEffect(() => {
     if (activeTab !== 'upload') {
@@ -490,20 +536,19 @@ export default function App() {
   }, [apps, currentUser]);
 
   const syncAppQueryUrl = useCallback(
-    (appId: string | null, shortCodeOverride?: string) => {
+    (appId: string | null) => {
       try {
         const url = new URL(window.location.href);
         const basePath = getAppBasePathname(url.pathname);
         if (appId) {
-          const code = shortCodeOverride || generateShortCodeForAppId(appId);
           url.searchParams.delete('app');
           url.searchParams.delete('s');
           if (serverOnline) {
             const cleanBase = basePath === '/' ? '' : basePath.replace(/\/$/, '');
-            url.pathname = `${cleanBase}/s/${code}`;
+            url.pathname = `${cleanBase}/apps/${encodeURIComponent(appId)}`;
           } else {
             url.pathname = basePath;
-            url.searchParams.set('s', code);
+            url.searchParams.set('app', appId);
           }
           url.hash = '';
         } else {
@@ -526,6 +571,55 @@ export default function App() {
     [serverOnline]
   );
 
+  const applyLocalDetailOverlay = useCallback(
+    async (detail: AppDetailResponse): Promise<AppDetailResponse> => {
+      const [localReviews, statsOverlay] = await Promise.all([
+        localGetAppReviews(detail.app.id).catch(() => []),
+        localGetAppStatsOverlay(detail.app.id).catch(() => null),
+      ]);
+      const reviewMap = new Map<string, ReviewItem>();
+      for (const r of detail.reviews) reviewMap.set(r.id, r);
+      for (const r of localReviews) {
+        if (!reviewMap.has(r.id)) reviewMap.set(r.id, r);
+      }
+      const mergedReviews = Array.from(reviewMap.values()).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      let mergedApp = detail.app;
+      if (statsOverlay) {
+        const nextDownloads = Math.max(mergedApp.downloads || 0, statsOverlay.downloads || 0);
+        if ((statsOverlay.reviewCount || 0) > (mergedApp.reviewCount || 0)) {
+          mergedApp = {
+            ...mergedApp,
+            downloads: nextDownloads,
+            averageRating: statsOverlay.averageRating ?? mergedApp.averageRating,
+            reviewCount: statsOverlay.reviewCount ?? mergedApp.reviewCount,
+            ratingDistribution: statsOverlay.ratingDistribution ?? mergedApp.ratingDistribution,
+          };
+        } else {
+          mergedApp = { ...mergedApp, downloads: nextDownloads };
+        }
+      }
+      if (mergedReviews.length > (mergedApp.reviewCount || 0)) {
+        const dist = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
+        let sum = 0;
+        for (const r of mergedReviews) {
+          const star = Math.min(5, Math.max(1, Math.round(r.rating))) as 1 | 2 | 3 | 4 | 5;
+          dist[star] += 1;
+          sum += r.rating;
+        }
+        mergedApp = {
+          ...mergedApp,
+          reviewCount: mergedReviews.length,
+          averageRating: Number((sum / mergedReviews.length).toFixed(1)),
+          ratingDistribution: dist,
+        };
+      }
+      return { app: mergedApp, reviews: mergedReviews };
+    },
+    []
+  );
+
   const openAppDetail = useCallback(
     async (appId: string, pushHistory = true) => {
       setPendingShortCode(null);
@@ -537,7 +631,7 @@ export default function App() {
         const currentShort = extractShortCodeFromLocation();
         const targetCode = generateShortCodeForAppId(appId);
         if (currentParam !== appId && currentShort !== targetCode) {
-          syncAppQueryUrl(appId, targetCode);
+          syncAppQueryUrl(appId);
         }
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -545,7 +639,7 @@ export default function App() {
       try {
         let backendDetail: AppDetailResponse | null = null;
         try {
-          const res = await fetch(`./api/apps/${encodeURIComponent(appId)}`);
+          const res = await fetch(resolveStorePath(`api/apps/${encodeURIComponent(appId)}`));
           const contentType = res.headers.get('content-type') || '';
           if (res.ok && contentType.includes('application/json')) {
             setServerOnline(true);
@@ -566,38 +660,40 @@ export default function App() {
             cloudDetail.reviews.length >= backendDetail.reviews.length
               ? cloudDetail.reviews
               : backendDetail.reviews;
-          setDetailData({ app: mergedApp, reviews: mergedReviews });
+          setDetailData(await applyLocalDetailOverlay({ app: mergedApp, reviews: mergedReviews }));
           return;
         }
 
         if (cloudDetail) {
-          setDetailData(cloudDetail);
+          setDetailData(await applyLocalDetailOverlay(cloudDetail));
           return;
         }
 
         if (backendDetail) {
-          setDetailData({
-            app: {
-              ...backendDetail.app,
-              serverSynced: true,
-              syncedToCloud:
-                FALLBACK_APP_IDS.has(backendDetail.app.id) ||
-                Boolean(backendDetail.app.syncedToCloud),
-            },
-            reviews: backendDetail.reviews,
-          });
+          setDetailData(
+            await applyLocalDetailOverlay({
+              app: {
+                ...backendDetail.app,
+                serverSynced: true,
+                syncedToCloud:
+                  FALLBACK_APP_IDS.has(backendDetail.app.id) ||
+                  Boolean(backendDetail.app.syncedToCloud),
+              },
+              reviews: backendDetail.reviews,
+            })
+          );
           return;
         }
 
         const localDetail = await localGetAppDetail(appId).catch(() => null);
         if (localDetail) {
-          setDetailData(localDetail);
+          setDetailData(await applyLocalDetailOverlay(localDetail));
           return;
         }
 
         const snapshotApp = await decodeSharedAppSnapshotAsync(appId);
         if (snapshotApp) {
-          setDetailData({ app: snapshotApp, reviews: [] });
+          setDetailData(await applyLocalDetailOverlay({ app: snapshotApp, reviews: [] }));
           return;
         }
 
@@ -607,7 +703,7 @@ export default function App() {
         setLoadingDetail(false);
       }
     },
-    [mergeAppLists, syncAppQueryUrl]
+    [applyLocalDetailOverlay, mergeAppLists, syncAppQueryUrl]
   );
 
   const openShortCodeDetail = useCallback(
@@ -619,7 +715,9 @@ export default function App() {
       try {
         // 1. Try Express backend short-link resolver (/api/short-links/:code)
         try {
-          const res = await fetch(`./api/short-links/${encodeURIComponent(shortCode)}`);
+          const res = await fetch(
+            resolveStorePath(`api/short-links/${encodeURIComponent(shortCode)}`)
+          );
           const ct = res.headers.get('content-type') || '';
           if (res.ok && ct.includes('application/json')) {
             setServerOnline(true);
@@ -631,10 +729,12 @@ export default function App() {
             if (data.app) {
               setSelectedAppId(data.app.id);
               setPendingShortCode(null);
-              setDetailData({
-                app: { ...data.app, serverSynced: true },
-                reviews: data.reviews || [],
-              });
+              setDetailData(
+                await applyLocalDetailOverlay({
+                  app: { ...data.app, serverSynced: true },
+                  reviews: data.reviews || [],
+                })
+              );
               return;
             }
             if (data.shortLink?.appId) {
@@ -653,10 +753,12 @@ export default function App() {
           setPendingShortCode(null);
           const fullDetail = await cloudGetAppDetail(cloudResolved.record.appId).catch(() => null);
           if (fullDetail) {
-            setDetailData(fullDetail);
+            setDetailData(await applyLocalDetailOverlay(fullDetail));
             return;
           }
-          setDetailData({ app: cloudResolved.previewApp, reviews: [] });
+          setDetailData(
+            await applyLocalDetailOverlay({ app: cloudResolved.previewApp, reviews: [] })
+          );
           return;
         }
 
@@ -676,7 +778,7 @@ export default function App() {
         if (snapshotApp) {
           setSelectedAppId(snapshotApp.id);
           setPendingShortCode(null);
-          setDetailData({ app: snapshotApp, reviews: [] });
+          setDetailData(await applyLocalDetailOverlay({ app: snapshotApp, reviews: [] }));
           return;
         }
 
@@ -686,7 +788,7 @@ export default function App() {
         setLoadingDetail(false);
       }
     },
-    [mergeAppLists, openAppDetail]
+    [applyLocalDetailOverlay, mergeAppLists, openAppDetail]
   );
 
   useEffect(() => {
@@ -760,52 +862,19 @@ export default function App() {
     return apps.find((a) => a.featured) || apps[0] || null;
   }, [apps]);
 
-  const handleQuickInstall = async (app: StoreApp) => {
-    if (quickInstallingId) return;
-    setQuickInstallingId(app.id);
-    setQuickInstallPercent(8);
-    setQuickInstallError(null);
-    setQuickReadyArtifact(null);
-
-    const artifact = await runDirectApkInstall(
-      app,
-      (progress) => {
-        if (progress.stage === 'error') {
-          setQuickInstallingId(null);
-          setQuickInstallPercent(0);
-          setQuickInstallError(progress.error || `تعذر تثبيت «${app.name}».`);
-          return;
-        }
-        setQuickInstallPercent(progress.percent);
-      },
-      (nextDownloads) => {
-        setApps((prev) =>
-          prev.map((a) => (a.id === app.id ? { ...a, downloads: nextDownloads } : a))
-        );
-      }
-    );
-
-    if (!artifact) {
-      setQuickInstallingId(null);
-      return;
-    }
-
-    setQuickInstallingId(null);
-    setQuickInstallPercent(100);
-    setQuickInstalledId(app.id);
-    setQuickReadyArtifact({
-      appId: app.id,
-      appName: app.name,
-      artifact,
-    });
-    window.setTimeout(() => {
-      setQuickInstalledId((prev) => (prev === app.id ? null : prev));
-    }, 3500);
+  const handleStartDirectInstall = (app: StoreApp) => {
+    setActiveInstallApp(app);
   };
 
-  const handleLaunchQuickArtifact = async () => {
-    if (!quickReadyArtifact) return;
-    await openApkInAndroidInstaller(quickReadyArtifact.artifact);
+  const handleInstallDownloadsChanged = (appId: string, nextDownloads: number) => {
+    setApps((prev) =>
+      prev.map((a) => (a.id === appId ? { ...a, downloads: nextDownloads } : a))
+    );
+    setDetailData((prev) =>
+      prev && prev.app.id === appId
+        ? { ...prev, app: { ...prev.app, downloads: nextDownloads } }
+        : prev
+    );
   };
 
   const handleAppUpdated = (updatedApp: StoreApp, updatedReviews?: ReviewItem[]) => {
@@ -890,6 +959,7 @@ export default function App() {
             onStartEdit={handleStartEdit}
             onCancelEdit={() => setEditingApp(null)}
             onAppSaved={handleAppSaved}
+            onAppDeleted={handleAppDeleted}
           />
         ) : selectedAppId || pendingShortCode ? (
           detailError ? (
@@ -925,6 +995,7 @@ export default function App() {
               onEditApp={handleStartEdit}
               onAppUpdated={handleAppUpdated}
               onAppDeleted={handleAppDeleted}
+              onRequestInstall={handleStartDirectInstall}
             />
           )
         ) : (
@@ -1055,29 +1126,24 @@ export default function App() {
                         return (
                           <button
                             type="button"
-                            onClick={() => void handleQuickInstall(featuredApp)}
-                            disabled={quickInstallingId === featuredApp.id}
-                            className={`inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-75 ${
+                            onClick={() => handleStartDirectInstall(featuredApp)}
+                            className={`inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold rounded-xl transition-colors whitespace-nowrap ${
                               isHeroUpdate
                                 ? 'bg-[#0B57D0] hover:bg-[#0842A0] text-white'
-                                : isHeroInstalled && quickInstalledId !== featuredApp.id
+                                : isHeroInstalled
                                 ? 'bg-[#E6F4EA] hover:bg-[#D5ECD9] text-[#01875F]'
                                 : 'bg-[#01875F] hover:bg-[#016E4D] text-white'
                             }`}
                           >
                             {isHeroUpdate ? (
                               <RefreshCw className="w-4 h-4" />
-                            ) : isHeroInstalled && quickInstalledId !== featuredApp.id ? (
+                            ) : isHeroInstalled ? (
                               <CheckCircle2 className="w-4 h-4" />
                             ) : (
                               <Download className="w-4 h-4" />
                             )}
                             <span>
-                              {quickInstallingId === featuredApp.id
-                                ? `جاري التنزيل للتثبيت ${quickInstallPercent}%...`
-                                : quickInstalledId === featuredApp.id
-                                ? 'اكتمل التجهيز — جارٍ التثبيت'
-                                : isHeroUpdate
+                              {isHeroUpdate
                                 ? `تحديث وتثبيت (v${featuredApp.versionName})`
                                 : isHeroInstalled
                                 ? 'إعادة تثبيت التطبيق'
@@ -1108,49 +1174,6 @@ export default function App() {
                   />
                 </div>
               </section>
-            )}
-
-            {/* Immediate Post-Download Package Installer Handoff Banner */}
-            {quickReadyArtifact && (
-              <div className="p-4 bg-[#E6F4EA] border border-[#01875F]/30 text-[#016E4D] rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-xs font-semibold">
-                  <Smartphone className="w-4 h-4 shrink-0" />
-                  <span>
-                    اكتمل تنزيل «{quickReadyArtifact.appName}» وجاهز للتثبيت المباشر دون الدخول لملفات الهاتف.
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void handleLaunchQuickArtifact()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-xl transition-colors"
-                  >
-                    <Smartphone className="w-3.5 h-3.5" />
-                    <span>فتح مُثبّت الحزم الآن</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setQuickReadyArtifact(null)}
-                    className="px-2.5 py-1.5 text-xs font-medium text-[#016E4D] hover:underline"
-                  >
-                    إغلاق
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Quick Install Validation Error */}
-            {quickInstallError && (
-              <div className="p-4 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center justify-between gap-3">
-                <span>{quickInstallError}</span>
-                <button
-                  type="button"
-                  onClick={() => setQuickInstallError(null)}
-                  className="font-semibold underline shrink-0"
-                >
-                  إغلاق
-                </button>
-              </div>
             )}
 
             {/* Catalog Section */}
@@ -1190,6 +1213,40 @@ export default function App() {
                     إعادة المحاولة
                   </button>
                 </div>
+              ) : apps.length === 0 ? (
+                <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch border border-[#E8EAED] rounded-3xl overflow-hidden bg-[#F8F9FA]">
+                  <div className="lg:col-span-6 p-8 sm:p-10 flex flex-col justify-center space-y-5">
+                    <div className="space-y-2">
+                      <span className="inline-block text-xs font-semibold text-[#01875F]">
+                        {STORE_NAME}
+                      </span>
+                      <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#202124]">
+                        مرحباً بك في {STORE_NAME}
+                      </h2>
+                      <p className="text-sm text-[#5F6368] leading-relaxed">
+                        لا توجد تطبيقات منشورة في المتجر حالياً. ادخل إلى لوحة التحكم لرفع أول تطبيق APK بصوره الترويجية ورابطه القصير.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTab('upload')}
+                        className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-xl transition-colors shadow-xs"
+                      >
+                        <Upload className="w-4 h-4" />
+                        <span>الدخول إلى لوحة التحكم ورفع تطبيق</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="lg:col-span-6 relative min-h-[220px] bg-[#E8EAED]">
+                    <img
+                      src={BUNDLED_HERO_BANNER}
+                      alt={STORE_NAME}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                </div>
               ) : filteredApps.length === 0 ? (
                 <div className="p-12 text-center border border-[#E8EAED] rounded-2xl space-y-3">
                   <p className="text-base font-semibold text-[#202124]">
@@ -1214,8 +1271,6 @@ export default function App() {
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
                   {filteredApps.map((app) => {
-                    const isInstalling = quickInstallingId === app.id;
-                    const isInstalledNow = quickInstalledId === app.id;
                     const dlInfo = getAppDownloadInfo(app, downloadHistory);
                     const hasUpdate = dlInfo.status === 'update';
                     const alreadyDownloaded = dlInfo.status === 'installed';
@@ -1288,26 +1343,16 @@ export default function App() {
 
                           <button
                             type="button"
-                            onClick={() => void handleQuickInstall(app)}
-                            disabled={isInstalling}
+                            onClick={() => handleStartDirectInstall(app)}
                             className={`inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                              isInstalledNow
-                                ? 'bg-[#E6F4EA] text-[#01875F]'
-                                : hasUpdate
+                              hasUpdate
                                 ? 'bg-[#0B57D0] hover:bg-[#0842A0] text-white'
                                 : alreadyDownloaded
                                 ? 'bg-[#E6F4EA] hover:bg-[#D5ECD9] text-[#01875F]'
                                 : 'bg-[#01875F] hover:bg-[#016E4D] text-white'
                             }`}
                           >
-                            {isInstalledNow ? (
-                              <>
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>جاهز للتثبيت</span>
-                              </>
-                            ) : isInstalling ? (
-                              <span>تثبيت {quickInstallPercent}%...</span>
-                            ) : hasUpdate ? (
+                            {hasUpdate ? (
                               <>
                                 <RefreshCw className="w-3.5 h-3.5" />
                                 <span>تحديث وتثبيت</span>
@@ -1335,9 +1380,17 @@ export default function App() {
         )}
       </main>
 
+      {activeInstallApp && (
+        <DirectInstallModal
+          app={activeInstallApp}
+          onClose={() => setActiveInstallApp(null)}
+          onDownloadsChanged={handleInstallDownloadsChanged}
+        />
+      )}
+
       <footer className="border-t border-[#E8EAED] bg-[#F8F9FA] mt-12">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#5F6368]">
-          <span>Play55 | متجر تطبيقات بلس — منصة تثبيت ومراجعة تطبيقات أندرويد</span>
+          <span>{STORE_NAME} — منصة تثبيت ومراجعة تطبيقات أندرويد</span>
           <div className="flex items-center gap-5">
             <button
               type="button"

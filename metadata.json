@@ -1,6 +1,6 @@
 {
-  "name": "متجر تطبيقات بلس",
-  "description": "متجر إلكتروني احترافي لتصفح وتثبيت تطبيقات أندرويد بصيغة APK مباشرة مع استخراج الأيقونات والصور الترويجية ونظام التقييمات والمراجعات.",
+  "name": "Omran play store",
+  "description": "متجر Omran play store لتصفح وتثبيت تطبيقات أندرويد بصيغة APK مباشرة مع استخراج الأيقونات والصور الترويجية والروابط القصيرة ونظام التقييمات.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

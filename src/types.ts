@@ -17,6 +17,17 @@ export interface ReviewItem {
   helpfulCount: number;
 }
 
+export interface AppVersionRecord {
+  id: string;
+  versionName: string;
+  versionCode: string;
+  sizeMB: number;
+  apkFilename: string;
+  apkSha256?: string;
+  whatsNew: string;
+  releasedAt: string;
+}
+
 export interface StoreApp {
   id: string;
   name: string;
@@ -35,6 +46,8 @@ export interface StoreApp {
   screenshots: string[];
   apkFilename: string;
   hasCustomApk: boolean;
+  hostedOnStore?: boolean;
+  versionHistory?: AppVersionRecord[];
   isBinaryManifest?: boolean;
   isSignedApk?: boolean;
   signatureScheme?: string;
@@ -87,6 +100,7 @@ export interface DeveloperSessionUser {
   email: string;
   photoURL?: string | null;
   provider: 'manual' | 'google';
+  isAdmin?: boolean;
 }
 
 export interface ExtractedApkInfo {

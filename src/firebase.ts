@@ -25,7 +25,15 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import type { AppCategory, AppDetailResponse, ReviewItem, ShortLinkRecord, StoreApp } from './types.ts';
+import type {
+  AppCategory,
+  AppDetailResponse,
+  AppVersionRecord,
+  ReviewItem,
+  ShortLinkRecord,
+  StoreApp,
+} from './types.ts';
+import { isAdminEmail, LEGACY_DEMO_APP_IDS } from './config/storeConfig.ts';
 import {
   generateShortCodeForAppId,
   isValidAppId,
@@ -105,8 +113,14 @@ async function testConnection() {
 
 void testConnection();
 
-export async function signInWithGoogle(): Promise<User> {
-  const credential = await signInWithPopup(auth, googleProvider);
+export async function signInWithGoogle(loginHint?: string): Promise<User> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters(
+    loginHint
+      ? { prompt: 'select_account', login_hint: loginHint }
+      : { prompt: 'select_account' }
+  );
+  const credential = await signInWithPopup(auth, provider);
   return credential.user;
 }
 
@@ -163,14 +177,6 @@ function toIsoTimestamp(value: unknown): string {
   return new Date().toISOString();
 }
 
-function sanitizeHttpsExternalUrl(raw?: string): string | undefined {
-  if (!raw || typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 500) return undefined;
-  if (!/^https:\/\/[^\s@]+$/.test(trimmed)) return undefined;
-  return trimmed;
-}
-
 function mapFirestoreDocToStoreApp(raw: Record<string, unknown>, docId: string): StoreApp {
   const distRaw = (raw.ratingDistribution as Record<string, unknown> | undefined) || {};
   const ratingDistribution = {
@@ -201,12 +207,12 @@ function mapFirestoreDocToStoreApp(raw: Record<string, unknown>, docId: string):
       : [],
     apkFilename: typeof raw.apkFilename === 'string' ? raw.apkFilename : '',
     hasCustomApk: Boolean(raw.hasCustomApk),
+    hostedOnStore: Boolean(raw.hasCustomApk),
     isBinaryManifest: typeof raw.isBinaryManifest === 'boolean' ? raw.isBinaryManifest : undefined,
     isSignedApk: typeof raw.isSignedApk === 'boolean' ? raw.isSignedApk : undefined,
     signatureScheme: typeof raw.signatureScheme === 'string' ? raw.signatureScheme : undefined,
     signerCertSha256: typeof raw.signerCertSha256 === 'string' ? raw.signerCertSha256 : undefined,
     apkSha256: typeof raw.apkSha256 === 'string' ? raw.apkSha256 : undefined,
-    externalApkUrl: sanitizeHttpsExternalUrl(typeof raw.externalApkUrl === 'string' ? raw.externalApkUrl : undefined),
     permissionsCount: Math.max(0, Math.floor(Number(raw.permissionsCount) || 0)),
     downloads: Math.max(0, Math.floor(Number(raw.downloads) || 0)),
     averageRating: Math.min(5, Math.max(0, Number(raw.averageRating) || 0)),
@@ -278,7 +284,7 @@ export function needsCloudMediaRepair(appData: StoreApp): boolean {
 }
 
 function normalizeStaticStoreMediaRef(url: string): string | null {
-  const trimmed = url.trim().replace(/^\/Play55(?=\/)/i, '');
+  const trimmed = url.trim().replace(/^\/(?:Play55|Omran-?play-?store)(?=\/)/i, '');
   const brandMatch = /^\.?\/?api\/brand-icon\/([a-z0-9_-]+)$/i.exec(trimmed);
   if (brandMatch?.[1]) {
     return `./api/brand-icon/${brandMatch[1].toLowerCase()}`;
@@ -431,7 +437,7 @@ export async function compressImageDataUrlForCloud(
   }
 
   // Relative upload path (./uploads/..., /uploads/...) or blob: URL -> fetch & convert to portable data URL
-  const normalizedRel = trimmed.replace(/^\/Play55(?=\/)/i, '');
+  const normalizedRel = trimmed.replace(/^\/(?:Play55|Omran-?play-?store)(?=\/)/i, '');
   const fetchTarget = normalizedRel.startsWith('/uploads/')
     ? `.${normalizedRel}`
     : normalizedRel.startsWith('uploads/')
@@ -459,7 +465,9 @@ export async function cloudListApps(): Promise<StoreApp[]> {
   try {
     const q = query(collection(db, 'apps'), orderBy('updatedAt', 'desc'), limit(200));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => mapFirestoreDocToStoreApp(d.data() as Record<string, unknown>, d.id));
+    return snap.docs
+      .map((d) => mapFirestoreDocToStoreApp(d.data() as Record<string, unknown>, d.id))
+      .filter((a) => !LEGACY_DEMO_APP_IDS.has(a.id));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'apps');
   }
@@ -503,11 +511,38 @@ export async function cloudGetAppDetail(appId: string): Promise<AppDetailRespons
     handleFirestoreError(error, OperationType.LIST, `apps/${appId}/reviews`);
   }
 
+  let versionHistory: AppVersionRecord[] = [];
+  try {
+    const verSnap = await getDocs(
+      query(collection(db, 'apps', appId, 'versions'), orderBy('releasedAt', 'desc'), limit(25))
+    );
+    versionHistory = verSnap.docs.map((d) => {
+      const v = d.data() as Record<string, unknown>;
+      return {
+        id: typeof v.id === 'string' && v.id ? v.id : d.id,
+        versionName: String(v.versionName || baseApp.versionName),
+        versionCode: String(v.versionCode || baseApp.versionCode),
+        sizeMB: Math.max(0.01, Number(v.sizeMB) || baseApp.sizeMB),
+        apkFilename: String(v.apkFilename || baseApp.apkFilename || ''),
+        apkSha256: typeof v.apkSha256 === 'string' ? v.apkSha256 : undefined,
+        whatsNew: String(v.whatsNew || ''),
+        releasedAt: toIsoTimestamp(v.releasedAt),
+      };
+    });
+  } catch {
+    versionHistory = [];
+  }
+
+  const enrichedBaseApp: StoreApp = {
+    ...baseApp,
+    ...(versionHistory.length > 0 ? { versionHistory } : {}),
+  };
+
   if (reviews.length > 0) {
     const stats = computeStatsFromReviews(reviews);
     return {
       app: {
-        ...baseApp,
+        ...enrichedBaseApp,
         averageRating: stats.averageRating,
         reviewCount: stats.reviewCount,
         ratingDistribution: stats.ratingDistribution,
@@ -516,7 +551,45 @@ export async function cloudGetAppDetail(appId: string): Promise<AppDetailRespons
     };
   }
 
-  return { app: baseApp, reviews };
+  return { app: enrichedBaseApp, reviews };
+}
+
+export async function recordCloudAppVersion(
+  appData: StoreApp,
+  fbUserUid: string
+): Promise<AppVersionRecord | null> {
+  if (!isValidAppId(appData.id) || !isValidAppId(fbUserUid)) {
+    return null;
+  }
+  const latestLocal = appData.versionHistory?.[0];
+  const rawVerId = latestLocal?.id && isValidAppId(latestLocal.id)
+    ? latestLocal.id
+    : `ver-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const verPayload: Record<string, unknown> = {
+    id: rawVerId,
+    appId: appData.id,
+    ownerUid: fbUserUid,
+    versionName: (appData.versionName.trim() || '1.0.0').slice(0, 64),
+    versionCode: (appData.versionCode.trim() || '1').slice(0, 32),
+    sizeMB: Math.max(0.01, Number(appData.sizeMB) || 1),
+    apkFilename: (appData.apkFilename || '').slice(0, 200),
+    whatsNew: (appData.whatsNew || '').trim().slice(0, 1000),
+    releasedAt: serverTimestamp(),
+  };
+  if (typeof appData.apkSha256 === 'string' && appData.apkSha256) {
+    verPayload.apkSha256 = appData.apkSha256.slice(0, 128);
+  }
+  await setDoc(doc(db, 'apps', appData.id, 'versions', rawVerId), verPayload);
+  return {
+    id: rawVerId,
+    versionName: String(verPayload.versionName),
+    versionCode: String(verPayload.versionCode),
+    sizeMB: Number(verPayload.sizeMB),
+    apkFilename: String(verPayload.apkFilename),
+    apkSha256: typeof verPayload.apkSha256 === 'string' ? verPayload.apkSha256 : undefined,
+    whatsNew: String(verPayload.whatsNew),
+    releasedAt: latestLocal?.releasedAt || new Date().toISOString(),
+  };
 }
 
 export async function cloudPublishOrUpdateApp(
@@ -528,7 +601,7 @@ export async function cloudPublishOrUpdateApp(
   if (!fbUser || !fbUser.emailVerified || !isValidAppId(appData.id)) {
     return { ok: false };
   }
-  if (appData.ownerUid && appData.ownerUid !== fbUser.uid) {
+  if (appData.ownerUid && appData.ownerUid !== fbUser.uid && !isAdminEmail(fbUser.email)) {
     return { ok: false };
   }
 
@@ -569,8 +642,6 @@ export async function cloudPublishOrUpdateApp(
     }
     safeScreenshots = recompacted;
   }
-
-  const safeExternalUrl = sanitizeHttpsExternalUrl(appData.externalApkUrl);
 
   const cleanName = appData.name.trim().slice(0, 120) || 'تطبيق';
   const cleanDeveloper = (appData.developer.trim() || fbUser.displayName || 'مطور مستقل').slice(0, 120);
@@ -622,7 +693,8 @@ export async function cloudPublishOrUpdateApp(
     fullDescription: cleanFullDesc,
     iconUrl: safeIconUrl,
     screenshots: safeScreenshots,
-    externalApkUrl: safeExternalUrl,
+    hostedOnStore: true,
+    externalApkUrl: undefined,
     syncedToCloud: true,
     ownerUid: appData.ownerUid || fbUser.uid,
   };
@@ -632,12 +704,11 @@ export async function cloudPublishOrUpdateApp(
 
     if (isUpdate && existingSnap?.exists()) {
       const updatePayload: Record<string, unknown> = { ...mutableFields };
-      if (safeExternalUrl) {
-        updatePayload.externalApkUrl = safeExternalUrl;
-      } else if (existingSnap.data()?.externalApkUrl) {
+      if (existingSnap.data()?.externalApkUrl) {
         updatePayload.externalApkUrl = deleteField();
       }
       await updateDoc(ref, updatePayload);
+      await recordCloudAppVersion(syncedAppResult, fbUser.uid).catch(() => null);
       await cloudUpsertShortLink(syncedAppResult).catch(() => null);
       return { ok: true, syncedApp: syncedAppResult };
     }
@@ -645,7 +716,6 @@ export async function cloudPublishOrUpdateApp(
     const createPayload: Record<string, unknown> = {
       id: appData.id,
       ...mutableFields,
-      ...(safeExternalUrl ? { externalApkUrl: safeExternalUrl } : {}),
       downloads: Math.max(0, Math.floor(Number(appData.downloads) || 1)),
       averageRating: Math.min(5, Math.max(0, Number(appData.averageRating) || 0)),
       reviewCount: Math.max(0, Math.floor(Number(appData.reviewCount) || 0)),
@@ -661,6 +731,7 @@ export async function cloudPublishOrUpdateApp(
     };
 
     await setDoc(ref, createPayload);
+    await recordCloudAppVersion(syncedAppResult, fbUser.uid).catch(() => null);
     await cloudUpsertShortLink(syncedAppResult).catch(() => null);
     return { ok: true, syncedApp: syncedAppResult };
   } catch (error) {
@@ -697,7 +768,10 @@ export async function cloudUpsertShortLink(appData: StoreApp): Promise<string | 
     const existingSnap = await getDoc(ref);
     if (existingSnap.exists()) {
       const existingData = existingSnap.data();
-      if (existingData?.ownerUid !== fbUser.uid || existingData?.appId !== appData.id) {
+      if (
+        (existingData?.ownerUid !== fbUser.uid && !isAdminEmail(fbUser.email)) ||
+        existingData?.appId !== appData.id
+      ) {
         return code;
       }
       const updatePayload: Record<string, unknown> = {
@@ -776,7 +850,7 @@ export async function cloudResolveShortLink(
     shortDescription: record.shortDescription,
     fullDescription: record.shortDescription,
     whatsNew: '',
-    packageName: 'com.play55.app',
+    packageName: 'com.omran.store.app',
     versionName: record.versionName,
     versionCode: '1',
     minAndroid: 'Android 8.0+',
@@ -811,7 +885,9 @@ export async function cloudDeleteApp(appId: string): Promise<boolean> {
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) return false;
-    if (snap.data()?.ownerUid !== fbUser.uid) return false;
+    if (snap.data()?.ownerUid !== fbUser.uid && !isAdminEmail(fbUser.email)) {
+      return false;
+    }
     await deleteDoc(ref);
     return true;
   } catch (error) {
@@ -842,9 +918,9 @@ export async function cloudSubmitReview(params: {
 
   const reviewId = `rev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const reviewPath = `apps/${params.app.id}/reviews/${reviewId}`;
-  const cleanAuthor = params.authorName.trim().slice(0, 60);
-  const cleanComment = params.comment.trim().slice(0, 1200);
+  const cleanAuthor = params.authorName.trim().slice(0, 60) || fbUser.displayName || 'مستخدم المتجر';
   const cleanRating = Math.min(5, Math.max(1, Math.round(params.rating)));
+  const cleanComment = params.comment.trim().slice(0, 1200) || `تقييم ${cleanRating} من 5 نجوم`;
 
   try {
     await setDoc(doc(db, 'apps', params.app.id, 'reviews', reviewId), {
@@ -871,8 +947,69 @@ export async function cloudSubmitReview(params: {
     helpfulCount: 0,
   };
 
+  // Update aggregate review counters directly on the parent /apps/{appId} document
+  const parentData = parentSnap.data() as Record<string, unknown>;
+  const existingCount = Math.max(0, Math.floor(Number(parentData.reviewCount) || 0));
+  const distRaw = (parentData.ratingDistribution as Record<string, unknown> | undefined) || {};
+  const nextDist = {
+    5: Math.max(0, Math.floor(Number(distRaw['5'] ?? 0) || 0)),
+    4: Math.max(0, Math.floor(Number(distRaw['4'] ?? 0) || 0)),
+    3: Math.max(0, Math.floor(Number(distRaw['3'] ?? 0) || 0)),
+    2: Math.max(0, Math.floor(Number(distRaw['2'] ?? 0) || 0)),
+    1: Math.max(0, Math.floor(Number(distRaw['1'] ?? 0) || 0)),
+  };
+  const starKey = cleanRating as 1 | 2 | 3 | 4 | 5;
+  nextDist[starKey] += 1;
+
+  const nextReviewCount = existingCount + 1;
+  const distTotal =
+    nextDist[1] + nextDist[2] + nextDist[3] + nextDist[4] + nextDist[5];
+  const nextAverageRating =
+    distTotal === nextReviewCount
+      ? Number(
+          (
+            (nextDist[1] * 1 +
+              nextDist[2] * 2 +
+              nextDist[3] * 3 +
+              nextDist[4] * 4 +
+              nextDist[5] * 5) /
+            nextReviewCount
+          ).toFixed(1)
+        )
+      : Number(
+          (
+            ((Number(parentData.averageRating) || 0) * existingCount + cleanRating) /
+            nextReviewCount
+          ).toFixed(1)
+        );
+
+  try {
+    await updateDoc(parentRef, {
+      averageRating: nextAverageRating,
+      reviewCount: nextReviewCount,
+      ratingDistribution: {
+        '5': nextDist[5],
+        '4': nextDist[4],
+        '3': nextDist[3],
+        '2': nextDist[2],
+        '1': nextDist[1],
+      },
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `apps/${params.app.id}`);
+  }
+
   const nextReviews = [review, ...params.existingReviews];
-  const stats = computeStatsFromReviews(nextReviews);
+  const stats =
+    nextReviews.length >= nextReviewCount
+      ? computeStatsFromReviews(nextReviews)
+      : {
+          averageRating: nextAverageRating,
+          reviewCount: nextReviewCount,
+          ratingDistribution: nextDist,
+        };
+
   return {
     review,
     app: {

@@ -63,7 +63,7 @@ export async function shareShortLinkWithAppImage(
   app: StoreApp,
   shortUrl: string
 ): Promise<'shared-with-image' | 'shared-link' | 'copied'> {
-  const title = `${app.name} (v${app.versionName}) — Play55`;
+  const title = `${app.name} (v${app.versionName}) — Omran play store`;
   const text = `${app.name} · ${app.shortDescription}\nالتثبيت المباشر:\n${shortUrl}`;
   const slug = app.packageName.replace(/[^a-zA-Z0-9_-]+/g, '-') || app.id;
 

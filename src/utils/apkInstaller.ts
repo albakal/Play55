@@ -6,11 +6,19 @@ import {
   localVerifyApkBlob,
 } from './localStoreEngine.ts';
 import { recordAppDownload } from './installHistory.ts';
+import { resolveStorePath } from './shareLink.ts';
 
-export type InstallStage = 'idle' | 'verifying' | 'downloading' | 'launching' | 'ready' | 'error';
+export type InstallStage =
+  | 'idle'
+  | 'preparing'
+  | 'awaiting_permission'
+  | 'installing'
+  | 'launched'
+  | 'error';
 
 export interface InstallProgressState {
   stage: InstallStage;
+  statusLabel: string;
   percent: number;
   downloadedBytes: number;
   totalBytes: number;
@@ -23,31 +31,79 @@ export interface ApkVerificationInfo {
   signatureScheme?: string | null;
   signerCertSha256?: string | null;
   sha256?: string | null;
-  externalApkUrl?: string | null;
+  hostedOnStore?: boolean;
   viaBlob?: boolean;
 }
 
 export interface CompletedInstallArtifact {
+  appId: string;
+  appName: string;
+  packageName: string;
+  versionName: string;
   filename: string;
+  backendOnline: boolean;
   apkBlob: Blob | null;
   apkFile: File | null;
   blobUrl: string | null;
   intentUrl: string | null;
   directHttpsUrl: string | null;
   canShareFile: boolean;
-  autoTriggered: boolean;
   apkCheckInfo: ApkVerificationInfo;
-  updatedDownloads: number;
 }
 
-const APK_MIME = 'application/vnd.android.package-archive';
+export type InstallLaunchMethod =
+  | 'bridge'
+  | 'intent'
+  | 'inline'
+  | 'shared'
+  | 'blob'
+  | 'desktop-qr';
 
-export function buildAndroidInstallerIntentUrl(httpsApkUrl: string): string | null {
+const APK_MIME = 'application/vnd.android.package-archive';
+const INSTALL_PERMISSION_KEY = 'omran_direct_install_permission_v1';
+
+interface AndroidInstallerBridge {
+  installApk?: (apkUrl: string, packageName?: string) => void;
+  installApkUrl?: (apkUrl: string, packageName?: string) => void;
+  installPackage?: (apkUrl: string, packageName?: string) => void;
+}
+
+export function isAndroidDevice(): boolean {
+  return typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
+}
+
+export function getStoredInstallPermission(): boolean {
+  if (typeof window === 'undefined') return false;
   try {
-    const parsed = new URL(httpsApkUrl, window.location.origin);
-    if (parsed.protocol !== 'https:') return null;
+    return window.localStorage.getItem(INSTALL_PERMISSION_KEY) === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+export function setStoredInstallPermission(granted: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (granted) {
+      window.localStorage.setItem(INSTALL_PERMISSION_KEY, 'granted');
+    } else {
+      window.localStorage.removeItem(INSTALL_PERMISSION_KEY);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function buildAndroidInstallerIntentUrl(apkUrl: string): string | null {
+  try {
+    const parsed = new URL(apkUrl, window.location.origin);
+    const isSameOrigin = parsed.origin === window.location.origin;
+    if (parsed.protocol !== 'https:' && !(isSameOrigin && parsed.protocol === 'http:')) {
+      return null;
+    }
+    const scheme = parsed.protocol.replace(':', '');
     const urlWithoutScheme = `${parsed.host}${parsed.pathname}${parsed.search}`;
-    return `intent://${urlWithoutScheme}#Intent;scheme=https;action=android.intent.action.VIEW;type=${APK_MIME};S.browser_fallback_url=${encodeURIComponent(
+    return `intent://${urlWithoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${APK_MIME};S.browser_fallback_url=${encodeURIComponent(
       parsed.toString()
     )};end`;
   } catch {
@@ -55,19 +111,59 @@ export function buildAndroidInstallerIntentUrl(httpsApkUrl: string): string | nu
   }
 }
 
-export function triggerBlobOrUrlHandoff(href: string, filename: string, isExternal = false): void {
-  const link = document.createElement('a');
-  link.href = href;
-  link.setAttribute('download', filename);
-  if (isExternal) {
-    link.rel = 'noopener noreferrer';
-  }
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+function getNativeAndroidBridge(): AndroidInstallerBridge | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    AndroidInstaller?: AndroidInstallerBridge;
+    OmranAndroidBridge?: AndroidInstallerBridge;
+    Android?: AndroidInstallerBridge;
+  };
+  return win.AndroidInstaller || win.OmranAndroidBridge || win.Android || null;
 }
 
-export async function openApkInAndroidInstaller(artifact: CompletedInstallArtifact): Promise<'shared' | 'intent' | 'download'> {
+export function launchAndroidPackageInstaller(
+  artifact: CompletedInstallArtifact
+): InstallLaunchMethod {
+  const bridge = getNativeAndroidBridge();
+  const targetUrl = artifact.directHttpsUrl || artifact.blobUrl || '';
+  if (bridge && targetUrl) {
+    const fn = bridge.installApkUrl || bridge.installApk || bridge.installPackage;
+    if (typeof fn === 'function') {
+      try {
+        fn.call(bridge, targetUrl, artifact.packageName);
+        return 'bridge';
+      } catch {
+        // Fall back to standard Android intent handoff
+      }
+    }
+  }
+
+  if (isAndroidDevice()) {
+    if (artifact.intentUrl) {
+      window.location.href = artifact.intentUrl;
+      return 'intent';
+    }
+    if (artifact.directHttpsUrl) {
+      window.location.href = artifact.directHttpsUrl;
+      return 'inline';
+    }
+    if (artifact.blobUrl) {
+      const link = document.createElement('a');
+      link.href = artifact.blobUrl;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return 'blob';
+    }
+  }
+
+  return 'desktop-qr';
+}
+
+export async function shareApkFileDirectly(
+  artifact: CompletedInstallArtifact
+): Promise<boolean> {
   if (
     artifact.apkFile &&
     typeof navigator !== 'undefined' &&
@@ -78,40 +174,35 @@ export async function openApkInAndroidInstaller(artifact: CompletedInstallArtifa
       if (navigator.canShare({ files: [artifact.apkFile] })) {
         await navigator.share({
           files: [artifact.apkFile],
-          title: artifact.filename,
+          title: artifact.appName,
         });
-        return 'shared';
+        return true;
       }
     } catch {
-      // Fall through to intent/download handoff
+      return false;
     }
   }
+  return false;
+}
 
-  const isAndroid = typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
-  if (isAndroid && artifact.intentUrl) {
-    window.location.href = artifact.intentUrl;
-    return 'intent';
-  }
-
-  if (artifact.blobUrl) {
-    triggerBlobOrUrlHandoff(artifact.blobUrl, artifact.filename);
-    return 'download';
-  }
-
-  if (artifact.directHttpsUrl) {
-    triggerBlobOrUrlHandoff(artifact.directHttpsUrl, artifact.filename, true);
-    return 'download';
-  }
-
-  return 'download';
+export function saveApkCopyForDesktop(artifact: CompletedInstallArtifact): void {
+  const href = artifact.blobUrl || artifact.directHttpsUrl;
+  if (!href) return;
+  const link = document.createElement('a');
+  link.href = href;
+  link.setAttribute('download', artifact.filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
 }
 
 async function streamDownloadApkBlob(
   url: string,
   expectedBytes: number,
-  onChunk: (downloaded: number, total: number) => void
+  onChunk: (downloaded: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<Blob> {
-  const res = await fetch(url);
+  const res = await fetch(url, { signal });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -132,6 +223,10 @@ async function streamDownloadApkBlob(
   let loaded = 0;
 
   while (true) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const { done, value } = await reader.read();
     if (done) break;
     if (value) {
@@ -150,17 +245,22 @@ async function streamDownloadApkBlob(
   return new Blob([merged], { type: APK_MIME });
 }
 
-export async function runDirectApkInstall(
+export async function prepareApkForInstall(
   app: StoreApp,
   onProgress: (state: InstallProgressState) => void,
-  onDownloadsChanged?: (nextDownloads: number) => void
+  signal?: AbortSignal
 ): Promise<CompletedInstallArtifact | null> {
   const filename = `${app.packageName}-v${app.versionName}.apk`;
-  onProgress({ stage: 'verifying', percent: 12, downloadedBytes: 0, totalBytes: 0 });
+  onProgress({
+    stage: 'preparing',
+    statusLabel: 'جارٍ تجهيز التطبيق...',
+    percent: 10,
+    downloadedBytes: 0,
+    totalBytes: Math.round((app.sizeMB || 1) * 1024 * 1024),
+  });
 
   let backendOnline = false;
   let verified = false;
-  let resolvedExternalUrl: string | null = null;
   let resolvedSha256: string | null = app.apkSha256 || null;
   let expectedSizeBytes = Math.round((app.sizeMB || 1) * 1024 * 1024);
   let apkCheckInfo: ApkVerificationInfo = {
@@ -169,22 +269,26 @@ export async function runDirectApkInstall(
     signatureScheme: app.signatureScheme || null,
     signerCertSha256: app.signerCertSha256 || null,
     sha256: resolvedSha256,
-    externalApkUrl: app.externalApkUrl || null,
+    hostedOnStore: true,
     viaBlob: false,
   };
 
   try {
-    const verifyRes = await fetch(`./api/apps/${encodeURIComponent(app.id)}/verify-apk`);
+    const verifyRes = await fetch(
+      resolveStorePath(`api/apps/${encodeURIComponent(app.id)}/verify-apk`),
+      { signal }
+    );
     const ct = verifyRes.headers.get('content-type') || '';
     if (ct.includes('application/json')) {
       backendOnline = true;
       if (!verifyRes.ok) {
         onProgress({
           stage: 'error',
+          statusLabel: 'تعذر تجهيز الحزمة',
           percent: 0,
           downloadedBytes: 0,
           totalBytes: 0,
-          error: 'تعذر العثور على حزمة APK الخاصة بهذا التطبيق.',
+          error: 'تعذر العثور على حزمة APK المستضافة على خادم المتجر لهذا التطبيق.',
         });
         return null;
       }
@@ -195,13 +299,13 @@ export async function runDirectApkInstall(
         signatureScheme?: string | null;
         signerCertSha256?: string | null;
         sha256?: string | null;
-        externalApkUrl?: string | null;
-        hasCustomApk?: boolean;
+        hostedOnStore?: boolean;
         sizeBytes?: number;
       };
       if (!vData.valid) {
         onProgress({
           stage: 'error',
+          statusLabel: 'تعذر تجهيز الحزمة',
           percent: 0,
           downloadedBytes: 0,
           totalBytes: 0,
@@ -212,7 +316,6 @@ export async function runDirectApkInstall(
       if (vData.sizeBytes && vData.sizeBytes > 0) {
         expectedSizeBytes = vData.sizeBytes;
       }
-      resolvedExternalUrl = !vData.hasCustomApk && vData.externalApkUrl ? vData.externalApkUrl : null;
       resolvedSha256 = vData.sha256 || resolvedSha256;
       apkCheckInfo = {
         isBinaryManifest: Boolean(vData.isBinaryManifest),
@@ -220,29 +323,27 @@ export async function runDirectApkInstall(
         signatureScheme: vData.signatureScheme || app.signatureScheme || null,
         signerCertSha256: vData.signerCertSha256 || app.signerCertSha256 || null,
         sha256: resolvedSha256,
-        externalApkUrl: vData.externalApkUrl || app.externalApkUrl || null,
+        hostedOnStore: Boolean(vData.hostedOnStore ?? true),
         viaBlob: false,
       };
       verified = true;
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return null;
     backendOnline = false;
   }
 
   if (!backendOnline) {
     const hasLocalBlob = await localHasStoredApkBlob(app.id);
-    const safeExternal =
-      app.externalApkUrl && /^https:\/\/[^\s@]+$/.test(app.externalApkUrl)
-        ? app.externalApkUrl
-        : null;
-    if (app.hasCustomApk && !safeExternal && !hasLocalBlob) {
+    if (app.hasCustomApk && !hasLocalBlob) {
       onProgress({
         stage: 'error',
+        statusLabel: 'تعذر تجهيز الحزمة',
         percent: 0,
         downloadedBytes: 0,
         totalBytes: 0,
         error:
-          'تعذر العثور على حزمة APK على الخادم؛ هذا التطبيق منشور من جهاز آخر على الاستضافة الثابتة دون رابط HTTPS مباشر. يرجى من المطور إضافة رابط تنزيل APK مباشر (HTTPS) أو النشر عبر خادم Play55 الكامل.',
+          'حزمة APK محفوظة على خادم الاستضافة الكامل للمتجر؛ يرجى فتح التطبيق عبر نطاق الخادم المباشر للبدء بالتثبيت.',
       });
       return null;
     }
@@ -250,6 +351,7 @@ export async function runDirectApkInstall(
     if (!localCheck.valid) {
       onProgress({
         stage: 'error',
+        statusLabel: 'تعذر تجهيز الحزمة',
         percent: 0,
         downloadedBytes: 0,
         totalBytes: 0,
@@ -257,7 +359,6 @@ export async function runDirectApkInstall(
       });
       return null;
     }
-    resolvedExternalUrl = localCheck.externalApkUrl || safeExternal || null;
     resolvedSha256 = localCheck.sha256 || resolvedSha256;
     apkCheckInfo = {
       isBinaryManifest: localCheck.isBinaryManifest,
@@ -265,112 +366,92 @@ export async function runDirectApkInstall(
       signatureScheme: localCheck.signatureScheme || app.signatureScheme || null,
       signerCertSha256: app.signerCertSha256 || null,
       sha256: resolvedSha256,
-      externalApkUrl: resolvedExternalUrl,
-      viaBlob: !resolvedExternalUrl,
+      hostedOnStore: false,
+      viaBlob: true,
     };
     verified = true;
   }
 
-  if (!verified) {
-    onProgress({
-      stage: 'error',
-      percent: 0,
-      downloadedBytes: 0,
-      totalBytes: 0,
-      error: 'تعذر التحقق من سلامة ملف APK.',
-    });
+  if (!verified || signal?.aborted) {
+    if (!signal?.aborted) {
+      onProgress({
+        stage: 'error',
+        statusLabel: 'تعذر تجهيز الحزمة',
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        error: 'تعذر التحقق من سلامة ملف APK.',
+      });
+    }
     return null;
   }
 
   onProgress({
-    stage: 'downloading',
-    percent: 20,
+    stage: 'preparing',
+    statusLabel: 'جارٍ تجهيز التطبيق...',
+    percent: 22,
     downloadedBytes: 0,
     totalBytes: expectedSizeBytes,
   });
 
-  let updatedDownloads = app.downloads;
-  if (backendOnline) {
-    try {
-      const res = await fetch(`./api/apps/${encodeURIComponent(app.id)}/install`, {
-        method: 'POST',
-      });
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as { downloads: number };
-        updatedDownloads = data.downloads;
-        onDownloadsChanged?.(updatedDownloads);
-      }
-    } catch {
-      // Non-blocking counter update
-    }
-  } else {
-    updatedDownloads = await localIncrementInstall(app).catch(() => app.downloads + 1);
-    onDownloadsChanged?.(updatedDownloads);
-  }
-
   let apkBlob: Blob | null = null;
-  let directHttpsUrl: string | null = resolvedExternalUrl;
+  let directHttpsUrl: string | null = null;
 
-  if (resolvedExternalUrl) {
-    try {
-      apkBlob = await streamDownloadApkBlob(
-        resolvedExternalUrl,
-        expectedSizeBytes,
-        (downloaded, total) => {
-          const pct = total > 0 ? Math.min(94, Math.round(20 + (downloaded / total) * 74)) : 60;
-          onProgress({
-            stage: 'downloading',
-            percent: pct,
-            downloadedBytes: downloaded,
-            totalBytes: total,
-          });
-        }
-      );
-    } catch {
-      // Third-party HTTPS host may disallow CORS fetch; direct browser handoff still works
-      apkBlob = null;
-    }
-  } else if (backendOnline) {
-    const installEndpoint = `./api/apps/${encodeURIComponent(app.id)}/install-apk`;
+  if (backendOnline) {
+    const versionTag = `${app.versionCode || '1'}-${app.updatedAt || ''}`;
+    const installEndpoint = resolveStorePath(
+      `api/apps/${encodeURIComponent(app.id)}/install-apk?v=${encodeURIComponent(versionTag)}`
+    );
     directHttpsUrl =
       typeof window !== 'undefined'
-        ? new URL(`./api/apps/${encodeURIComponent(app.id)}/install-apk?mode=open`, window.location.href).toString()
+        ? new URL(
+            resolveStorePath(
+              `apps/${encodeURIComponent(app.id)}/download.apk?mode=open&v=${encodeURIComponent(versionTag)}`
+            ),
+            window.location.origin
+          ).toString()
         : null;
     try {
       apkBlob = await streamDownloadApkBlob(
         installEndpoint,
         expectedSizeBytes,
         (downloaded, total) => {
-          const pct = total > 0 ? Math.min(94, Math.round(20 + (downloaded / total) * 74)) : 60;
+          const pct = total > 0 ? Math.min(96, Math.round(22 + (downloaded / total) * 74)) : 65;
           onProgress({
-            stage: 'downloading',
+            stage: 'preparing',
+            statusLabel: 'جارٍ تجهيز التطبيق...',
             percent: pct,
             downloadedBytes: downloaded,
             totalBytes: total,
           });
-        }
+        },
+        signal
       );
-    } catch {
-      apkBlob = null;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return null;
+      onProgress({
+        stage: 'error',
+        statusLabel: 'تعذر جلب الحزمة',
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: expectedSizeBytes,
+        error: 'تعذر جلب حزمة APK من خوادم المتجر، يرجى المحاولة مرة أخرى.',
+      });
+      return null;
     }
   } else {
     const rawBlob = await localBuildOrFetchApkBlob(app);
     apkBlob = new Blob([rawBlob], { type: APK_MIME });
     onProgress({
-      stage: 'downloading',
-      percent: 94,
+      stage: 'preparing',
+      statusLabel: 'جارٍ تجهيز التطبيق...',
+      percent: 96,
       downloadedBytes: apkBlob.size,
       totalBytes: apkBlob.size,
     });
   }
 
-  onProgress({
-    stage: 'launching',
-    percent: 98,
-    downloadedBytes: apkBlob?.size || expectedSizeBytes,
-    totalBytes: apkBlob?.size || expectedSizeBytes,
-  });
+  if (signal?.aborted) return null;
 
   const apkFile = apkBlob ? new File([apkBlob], filename, { type: APK_MIME }) : null;
   const blobUrl = apkBlob ? URL.createObjectURL(apkBlob) : null;
@@ -389,32 +470,49 @@ export async function runDirectApkInstall(
     }
   }
 
-  // Automatically trigger immediate post-download handoff as soon as download completes (no File Manager needed)
-  if (blobUrl) {
-    triggerBlobOrUrlHandoff(blobUrl, filename);
-  } else if (directHttpsUrl) {
-    triggerBlobOrUrlHandoff(directHttpsUrl, filename, true);
-  }
-
-  recordAppDownload(app, resolvedSha256);
-
-  onProgress({
-    stage: 'ready',
-    percent: 100,
-    downloadedBytes: apkBlob?.size || expectedSizeBytes,
-    totalBytes: apkBlob?.size || expectedSizeBytes,
-  });
-
   return {
+    appId: app.id,
+    appName: app.name,
+    packageName: app.packageName,
+    versionName: app.versionName,
     filename,
+    backendOnline,
     apkBlob,
     apkFile,
     blobUrl,
     intentUrl,
     directHttpsUrl,
     canShareFile,
-    autoTriggered: true,
     apkCheckInfo,
-    updatedDownloads,
   };
+}
+
+export async function recordInstallLaunch(
+  app: StoreApp,
+  artifact: CompletedInstallArtifact,
+  onDownloadsChanged?: (nextDownloads: number) => void
+): Promise<number> {
+  recordAppDownload(app, artifact.apkCheckInfo.sha256);
+
+  if (artifact.backendOnline) {
+    try {
+      const res = await fetch(
+        resolveStorePath(`api/apps/${encodeURIComponent(app.id)}/install`),
+        { method: 'POST' }
+      );
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as { downloads: number };
+        onDownloadsChanged?.(data.downloads);
+        return data.downloads;
+      }
+    } catch {
+      // Non-blocking counter update
+    }
+    return app.downloads;
+  }
+
+  const next = await localIncrementInstall(app).catch(() => app.downloads + 1);
+  onDownloadsChanged?.(next);
+  return next;
 }

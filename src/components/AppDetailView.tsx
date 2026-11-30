@@ -2,25 +2,26 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import QRCode from 'qrcode';
 import {
-  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Copy,
   Download,
   Edit3,
+  HardDrive,
+  History,
   Link2,
   QrCode,
   RefreshCw,
   Share2,
-  ShieldCheck,
   Smartphone,
   Star,
   ThumbsUp,
   Trash2,
   X,
 } from 'lucide-react';
-import type { DeveloperSessionUser, ReviewItem, StoreApp } from '../types.ts';
+import type { AppVersionRecord, DeveloperSessionUser, ReviewItem, StoreApp } from '../types.ts';
 import { resolveAssetUrl } from '../catalog/fallbackStore.ts';
+import { STORE_NAME, isAdminUser } from '../config/storeConfig.ts';
 import { auth, cloudDeleteApp, cloudSubmitReview } from '../firebase.ts';
 import {
   localDeleteApp,
@@ -34,17 +35,11 @@ import {
 } from '../utils/installHistory.ts';
 import type { DownloadedAppRecord } from '../utils/installHistory.ts';
 import {
+  buildCanonicalAppPageUrl,
   buildCompressedShortShareUrl,
   buildPermanentAppShareUrl,
+  resolveStorePath,
 } from '../utils/shareLink.ts';
-import {
-  openApkInAndroidInstaller,
-  runDirectApkInstall,
-} from '../utils/apkInstaller.ts';
-import type {
-  CompletedInstallArtifact,
-  InstallProgressState,
-} from '../utils/apkInstaller.ts';
 import { shareShortLinkWithAppImage } from '../utils/shareWithImage.ts';
 import { AppIcon } from './AppIcon.tsx';
 import { StarRating } from './StarRating.tsx';
@@ -59,6 +54,7 @@ interface AppDetailViewProps {
   onEditApp: (app: StoreApp) => void;
   onAppUpdated: (updatedApp: StoreApp, updatedReviews?: ReviewItem[]) => void;
   onAppDeleted: (appId: string) => void;
+  onRequestInstall: (app: StoreApp) => void;
 }
 
 function formatInstalls(count: number): string {
@@ -89,21 +85,15 @@ export function AppDetailView({
   onEditApp,
   onAppUpdated,
   onAppDeleted,
+  onRequestInstall,
 }: AppDetailViewProps) {
-  const [installState, setInstallState] = useState<InstallProgressState>({
-    stage: 'idle',
-    percent: 0,
-    downloadedBytes: 0,
-    totalBytes: 0,
-  });
-  const [completedArtifact, setCompletedArtifact] = useState<CompletedInstallArtifact | null>(null);
-  const [installerLaunchedNotice, setInstallerLaunchedNotice] = useState<string | null>(null);
   const [downloadHistory, setDownloadHistory] = useState<Record<string, DownloadedAppRecord>>(() =>
     getDownloadedAppsMap()
   );
   const [showQrPanel, setShowQrPanel] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedShare, setCopiedShare] = useState(false);
+  const [copiedCanonical, setCopiedCanonical] = useState(false);
   const [shareImageStatus, setShareImageStatus] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [brokenShots, setBrokenShots] = useState<Record<string, boolean>>({});
@@ -119,6 +109,10 @@ export function AppDetailView({
   const [helpfulVoted, setHelpfulVoted] = useState<Record<string, boolean>>({});
 
   const shareOpts = { preferPathShortLink: serverOnline, serverOnline };
+  const canonicalAppUrl = buildCanonicalAppPageUrl(app, {
+    preferPathShortLink: serverOnline || Boolean(app.serverSynced),
+    serverOnline: serverOnline || Boolean(app.serverSynced),
+  });
   const [shortAppUrl, setShortAppUrl] = useState<string>(() =>
     buildPermanentAppShareUrl(app, shareOpts)
   );
@@ -152,17 +146,6 @@ export function AppDetailView({
   }, []);
 
   useEffect(() => {
-    return () => {
-      if (completedArtifact?.blobUrl) {
-        URL.revokeObjectURL(completedArtifact.blobUrl);
-      }
-    };
-  }, [completedArtifact]);
-
-  useEffect(() => {
-    setInstallState({ stage: 'idle', percent: 0, downloadedBytes: 0, totalBytes: 0 });
-    setCompletedArtifact(null);
-    setInstallerLaunchedNotice(null);
     setShowQrPanel(false);
     setBrokenShots({});
     setConfirmDelete(false);
@@ -175,14 +158,18 @@ export function AppDetailView({
     let cancelled = false;
     (async () => {
       let qrTarget = shortAppUrl;
+      const storeApkUrl = new URL(
+        resolveStorePath(`apps/${encodeURIComponent(app.id)}/download.apk?mode=open`),
+        window.location.origin
+      ).toString();
       if (serverOnline) {
-        qrTarget = `${window.location.origin}/api/apps/${encodeURIComponent(app.id)}/install-apk?mode=open`;
+        qrTarget = storeApkUrl;
       } else {
         try {
-          const res = await fetch('./api/health');
+          const res = await fetch(resolveStorePath('api/health'));
           const ct = res.headers.get('content-type') || '';
           if (res.ok && ct.includes('application/json')) {
-            qrTarget = `${window.location.origin}/api/apps/${encodeURIComponent(app.id)}/install-apk?mode=open`;
+            qrTarget = storeApkUrl;
           }
         } catch {
           // Static fallback URL already selected
@@ -206,38 +193,17 @@ export function AppDetailView({
     };
   }, [showQrPanel, app.id, shortAppUrl, serverOnline]);
 
-  const handleDirectInstall = async () => {
-    if (
-      installState.stage === 'verifying' ||
-      installState.stage === 'downloading' ||
-      installState.stage === 'launching'
-    ) {
-      return;
-    }
-    setInstallerLaunchedNotice(null);
-    const artifact = await runDirectApkInstall(
-      app,
-      (nextState) => setInstallState(nextState),
-      (nextDownloads) => onAppUpdated({ ...app, downloads: nextDownloads })
-    );
-    if (!artifact) return;
-
-    setCompletedArtifact(artifact);
-    const isAndroid = /android/i.test(navigator.userAgent);
-    if (!isAndroid) {
-      setShowQrPanel(true);
-    }
+  const handleDirectInstall = () => {
+    onRequestInstall(app);
   };
 
-  const handleLaunchInstallerNow = async () => {
-    if (!completedArtifact) return;
-    const method = await openApkInAndroidInstaller(completedArtifact);
-    if (method === 'shared') {
-      setInstallerLaunchedNotice('تم إرسال ملف APK مباشرة إلى مُثبّت حزم النظام.');
-    } else if (method === 'intent') {
-      setInstallerLaunchedNotice('تم تشغيل مُثبّت Android للحزمة مباشرة.');
-    } else {
-      setInstallerLaunchedNotice('تم فتح حزمة APK — اضغط «فتح» لتشغيل مُثبّت التطبيقات فوراً.');
+  const handleCopyCanonicalUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(canonicalAppUrl);
+      setCopiedCanonical(true);
+      window.setTimeout(() => setCopiedCanonical(false), 2500);
+    } catch {
+      setCopiedCanonical(false);
     }
   };
 
@@ -272,27 +238,33 @@ export function AppDetailView({
     }
   };
 
+  const scrollToReviews = () => {
+    const section = document.getElementById('reviews-section');
+    if (section) {
+      section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    window.setTimeout(() => {
+      document.getElementById('reviewer-comment')?.focus();
+    }, 350);
+  };
+
   const handleReviewSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setReviewError(null);
     setReviewSuccess(false);
 
-    if (authorInput.trim().length < 2) {
-      setReviewError('يرجى كتابة اسمك لعرضه بجانب المراجعة.');
-      return;
-    }
-    if (commentInput.trim().length < 4) {
-      setReviewError('يرجى كتابة تعليق لا يقل عن 4 أحرف.');
-      return;
-    }
+    const effectiveAuthor =
+      authorInput.trim() || currentUser?.displayName || 'مستخدم المتجر';
+    const effectiveComment =
+      commentInput.trim() || `تقييم ${ratingInput} من 5 نجوم`;
 
     const saveReviewFallback = async () => {
       if (auth.currentUser?.emailVerified) {
         const cloudSaved = await cloudSubmitReview({
           app,
-          authorName: authorInput.trim(),
+          authorName: effectiveAuthor,
           rating: ratingInput,
-          comment: commentInput.trim(),
+          comment: effectiveComment,
           existingReviews: reviews,
         }).catch(() => null);
         if (cloudSaved) {
@@ -302,27 +274,38 @@ export function AppDetailView({
       }
       const localSaved = await localSubmitReview({
         app,
-        authorName: authorInput.trim(),
+        authorName: effectiveAuthor,
         rating: ratingInput,
-        comment: commentInput.trim(),
+        comment: effectiveComment,
+        existingReviews: reviews,
       });
       onAppUpdated(localSaved.app, [localSaved.review, ...reviews]);
     };
 
     setSubmittingReview(true);
     try {
-      const res = await fetch(`./api/apps/${encodeURIComponent(app.id)}/reviews`, {
+      const res = await fetch(
+        resolveStorePath(`api/apps/${encodeURIComponent(app.id)}/reviews`),
+        {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'OmranPlayStore',
+        },
         body: JSON.stringify({
-          authorName: authorInput.trim(),
+          authorName: effectiveAuthor,
           rating: ratingInput,
-          comment: commentInput.trim(),
+          comment: effectiveComment,
         }),
       });
 
       const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json') || res.status === 405) {
+      if (
+        !contentType.includes('application/json') ||
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status >= 500
+      ) {
         await saveReviewFallback();
         setAuthorInput('');
         setCommentInput('');
@@ -368,7 +351,9 @@ export function AppDetailView({
     const targetReview = reviews.find((r) => r.id === reviewId);
     try {
       const res = await fetch(
-        `./api/apps/${encodeURIComponent(app.id)}/reviews/${encodeURIComponent(reviewId)}/helpful`,
+        resolveStorePath(
+          `api/apps/${encodeURIComponent(app.id)}/reviews/${encodeURIComponent(reviewId)}/helpful`
+        ),
         { method: 'POST' }
       );
       const contentType = res.headers.get('content-type') || '';
@@ -398,12 +383,12 @@ export function AppDetailView({
     try {
       const token = await getAuthToken();
       const headers: Record<string, string> = {
-        'X-Requested-With': 'Play55',
+        'X-Requested-With': 'OmranPlayStore',
       };
       if (token) {
         headers.Authorization = `Bearer ${token}`;
       }
-      const res = await fetch(`./api/apps/${encodeURIComponent(app.id)}`, {
+      const res = await fetch(resolveStorePath(`api/apps/${encodeURIComponent(app.id)}`), {
         method: 'DELETE',
         credentials: 'include',
         headers,
@@ -417,7 +402,7 @@ export function AppDetailView({
     }
 
     const deletedCloud = await cloudDeleteApp(app.id).catch(() => false);
-    const deletedLocal = await localDeleteApp(app.id, currentUser.uid).catch(() => false);
+    const deletedLocal = await localDeleteApp(app.id, currentUser.uid, currentUser.email).catch(() => false);
     if (deletedAnywhere || deletedCloud || deletedLocal) {
       onAppDeleted(app.id);
     }
@@ -427,6 +412,7 @@ export function AppDetailView({
   const downloadInfo = getAppDownloadInfo(app, downloadHistory);
   const hasNewUpdate = downloadInfo.status === 'update';
   const alreadyInstalledLatest = downloadInfo.status === 'installed';
+  const canManageApp = Boolean(currentUser && (app.ownerUid === currentUser.uid || isAdminUser(currentUser)));
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-10">
@@ -441,7 +427,7 @@ export function AppDetailView({
           <span>العودة إلى واجهة المتجر</span>
         </button>
 
-        {currentUser && app.ownerUid === currentUser.uid && (
+        {canManageApp && (
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -519,65 +505,34 @@ export function AppDetailView({
 
         {/* Direct Install & Share Action Column */}
         <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-end gap-3 shrink-0 lg:min-w-[270px]">
-          {(() => {
-            const isBusy =
-              installState.stage === 'verifying' ||
-              installState.stage === 'downloading' ||
-              installState.stage === 'launching';
-            return (
-              <button
-                type="button"
-                onClick={handleDirectInstall}
-                disabled={isBusy}
-                className={`w-full inline-flex items-center justify-center gap-2.5 px-7 py-3.5 text-sm font-semibold rounded-xl transition-colors shadow-xs disabled:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 ${
-                  hasNewUpdate
-                    ? 'bg-[#0B57D0] hover:bg-[#0842A0] text-white focus-visible:outline-[#0B57D0]'
-                    : alreadyInstalledLatest && installState.stage !== 'ready'
-                    ? 'bg-[#E6F4EA] hover:bg-[#D5ECD9] text-[#01875F] border border-[#01875F]/25 focus-visible:outline-[#01875F]'
-                    : 'bg-[#01875F] hover:bg-[#016E4D] text-white focus-visible:outline-[#01875F]'
-                }`}
-              >
-                {installState.stage === 'verifying' ? (
-                  <>
-                    <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                    <span className="tabular-nums">جاري فحص حزمة APK ({installState.percent}%)</span>
-                  </>
-                ) : installState.stage === 'downloading' ? (
-                  <>
-                    <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                    <span className="tabular-nums">
-                      جاري التنزيل للتثبيت المباشر ({installState.percent}%)
-                    </span>
-                  </>
-                ) : installState.stage === 'launching' ? (
-                  <>
-                    <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                    <span>اكتمل التنزيل — جاري التثبيت...</span>
-                  </>
-                ) : installState.stage === 'ready' ? (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>{hasNewUpdate ? 'تحديث وتثبيت مجدداً' : 'تم التحميل — إعادة التثبيت'}</span>
-                  </>
-                ) : hasNewUpdate ? (
-                  <>
-                    <RefreshCw className="w-4 h-4" />
-                    <span>تحديث وتثبيت (v{app.versionName})</span>
-                  </>
-                ) : alreadyInstalledLatest ? (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>إعادة تثبيت التطبيق</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-4 h-4" />
-                    <span>تثبيت التطبيق</span>
-                  </>
-                )}
-              </button>
-            );
-          })()}
+          <button
+            type="button"
+            onClick={handleDirectInstall}
+            className={`w-full inline-flex items-center justify-center gap-2.5 px-7 py-3.5 text-sm font-semibold rounded-xl transition-colors shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 ${
+              hasNewUpdate
+                ? 'bg-[#0B57D0] hover:bg-[#0842A0] text-white focus-visible:outline-[#0B57D0]'
+                : alreadyInstalledLatest
+                ? 'bg-[#E6F4EA] hover:bg-[#D5ECD9] text-[#01875F] border border-[#01875F]/25 focus-visible:outline-[#01875F]'
+                : 'bg-[#01875F] hover:bg-[#016E4D] text-white focus-visible:outline-[#01875F]'
+            }`}
+          >
+            {hasNewUpdate ? (
+              <>
+                <RefreshCw className="w-4 h-4" />
+                <span>تحديث وتثبيت (v{app.versionName})</span>
+              </>
+            ) : alreadyInstalledLatest ? (
+              <>
+                <CheckCircle2 className="w-4 h-4" />
+                <span>إعادة تثبيت التطبيق</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                <span>تثبيت التطبيق</span>
+              </>
+            )}
+          </button>
 
           {hasNewUpdate && downloadInfo.previousRecord && (
             <p className="text-[11px] font-medium text-[#0B57D0] bg-[#E8F0FE] border border-[#0B57D0]/20 rounded-lg px-3 py-1.5 w-full text-center">
@@ -609,198 +564,135 @@ export function AppDetailView({
         </div>
       </section>
 
-      {/* Short Direct Link Card with Attached App Image Preview */}
-      <section className="p-4 sm:p-5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5 min-w-0">
-          <AppIcon
-            src={app.iconUrl}
-            alt={app.name}
-            className="w-12 h-12 rounded-xl shrink-0 border border-[#E8EAED] bg-white"
-          />
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <Link2 className="w-3.5 h-3.5 text-[#01875F] shrink-0" />
-              <span className="text-xs font-bold text-[#202124]">
-                الرابط القصير المباشر مع صورة التطبيق:
-              </span>
-              <span className="text-[11px] font-medium text-[#01875F] bg-[#E6F4EA] px-2 py-0.5 rounded-md">
-                {app.name} · v{app.versionName}
-              </span>
+      {/* Dedicated Permanent Store Link & Short Share Link Card */}
+      <section className="p-4 sm:p-5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <AppIcon
+                src={app.iconUrl}
+                alt={app.name}
+                className="w-12 h-12 rounded-xl border border-[#E8EAED] bg-white"
+              />
+              {app.screenshots?.[0] && resolveAssetUrl(app.screenshots[0]) && !brokenShots[resolveAssetUrl(app.screenshots[0])] && (
+                <img
+                  src={resolveAssetUrl(app.screenshots[0])}
+                  alt={`صورة معاينة ${app.name}`}
+                  referrerPolicy="no-referrer"
+                  onError={() =>
+                    setBrokenShots((prev) => ({
+                      ...prev,
+                      [resolveAssetUrl(app.screenshots[0])]: true,
+                    }))
+                  }
+                  className="hidden sm:block w-16 h-12 rounded-xl object-cover border border-[#E8EAED] bg-white"
+                />
+              )}
             </div>
-            <code className="block text-xs font-mono text-[#5F6368] truncate" dir="ltr">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <HardDrive className="w-3.5 h-3.5 text-[#01875F] shrink-0" />
+                <span className="text-xs font-bold text-[#202124]">
+                  رابط التطبيق المستضاف على {STORE_NAME}:
+                </span>
+                <span className="text-[11px] font-medium text-[#01875F] bg-[#E6F4EA] px-2 py-0.5 rounded-md">
+                  {app.name} · v{app.versionName}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#5F6368]">
+                رابط خاص ودائم على نطاق المتجر يفتح صفحة التطبيق ويوفر التنزيل المباشر لأحدث إصدار بدون أي تحويل خارجي.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyCanonicalUrl}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#202124] bg-white border border-[#DADCE0] hover:bg-[#F1F3F4] rounded-xl transition-colors"
+            >
+              <Copy className="w-3.5 h-3.5 text-[#01875F]" />
+              <span>{copiedCanonical ? 'تم نسخ الدائم' : 'نسخ الرابط الدائم'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyShortUrl}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#202124] bg-white border border-[#DADCE0] hover:bg-[#F1F3F4] rounded-xl transition-colors"
+            >
+              <Link2 className="w-3.5 h-3.5 text-[#0B57D0]" />
+              <span>{copiedShare ? 'تم نسخ القصير' : 'نسخ القصير'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleShareWithImage}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-xl transition-colors"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>{shareImageStatus || 'مشاركة مع الصورة'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-3 border-t border-[#E8EAED]">
+          <div className="p-2.5 bg-white border border-[#E8EAED] rounded-xl min-w-0">
+            <span className="block text-[10px] font-semibold text-[#5F6368] mb-0.5">
+              الرابط الدائم للصفحة:
+            </span>
+            <code className="block text-[11px] font-mono text-[#202124] truncate" dir="ltr">
+              {canonicalAppUrl}
+            </code>
+          </div>
+          <div className="p-2.5 bg-white border border-[#E8EAED] rounded-xl min-w-0">
+            <span className="block text-[10px] font-semibold text-[#5F6368] mb-0.5">
+              الرابط القصير للمشاركة السريعة:
+            </span>
+            <code className="block text-[11px] font-mono text-[#202124] truncate" dir="ltr">
               {shortAppUrl}
             </code>
           </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleCopyShortUrl}
-            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#202124] bg-white border border-[#DADCE0] hover:bg-[#F1F3F4] rounded-xl transition-colors"
-          >
-            <Copy className="w-3.5 h-3.5 text-[#01875F]" />
-            <span>{copiedShare ? 'تم نسخ الرابط القصير' : 'نسخ الرابط القصير'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleShareWithImage}
-            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-xl transition-colors"
-          >
-            <Share2 className="w-3.5 h-3.5" />
-            <span>{shareImageStatus || 'مشاركة مع الصورة'}</span>
-          </button>
-        </div>
       </section>
 
-      {/* Install Error Banner */}
-      {installState.stage === 'error' && installState.error && (
-        <section className="p-5 bg-red-50 border border-red-200 rounded-2xl flex items-start gap-3">
-          <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <h3 className="text-sm font-bold text-red-800">تعذر متابعة تثبيت الحزمة</h3>
-            <p className="text-xs text-red-700 leading-relaxed">{installState.error}</p>
+      {/* QR Phone Direct Install Panel */}
+      {showQrPanel && qrDataUrl && (
+        <section className="p-5 sm:p-6 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-6">
+          <div className="space-y-1.5 text-center sm:text-right">
+            <h3 className="text-sm font-bold text-[#202124]">
+              التثبيت المباشر على هاتف Android عبر رمز QR
+            </h3>
+            <p className="text-xs text-[#5F6368] leading-relaxed max-w-xl">
+              امسح الرمز بكاميرا هاتفك لفتح حزمة {app.name} (v{app.versionName}) المستضافة على خوادم {STORE_NAME} وبدء التثبيت مباشرةً.
+            </p>
           </div>
-        </section>
-      )}
-
-      {/* Install Progress, Auto Post-Download Installer Launcher & QR Phone Handoff Notice */}
-      {(installState.stage === 'verifying' ||
-        installState.stage === 'downloading' ||
-        installState.stage === 'launching' ||
-        installState.stage === 'ready' ||
-        showQrPanel) && (
-        <section className="p-5 sm:p-6 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-          <div className="space-y-3 flex-1">
-            <div className="flex items-center gap-3">
-              <AppIcon
-                src={app.iconUrl}
-                alt={app.name}
-                className="w-10 h-10 rounded-xl shrink-0"
-              />
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold text-[#202124]">
-                  <ShieldCheck className="w-4 h-4 text-[#01875F] shrink-0" />
-                  <span>
-                    {installState.stage === 'ready'
-                      ? `اكتمل تنزيل APK وجاري فتح مُثبّت Android مباشرة — ${app.name} (v${app.versionName})`
-                      : installState.stage === 'downloading'
-                      ? `جاري تنزيل حزمة ${app.name} لتشغيل التثبيت التلقائي (${installState.percent}%)...`
-                      : installState.stage === 'launching'
-                      ? `اكتمل التنزيل! جاري تحويل الحزمة إلى مُثبّت النظام...`
-                      : installState.stage === 'verifying'
-                      ? `جاري فحص سلامة ملف APK الخاص بتطبيق ${app.name}...`
-                      : `التثبيت المباشر لتطبيق ${app.name} (v${app.versionName})`}
-                  </span>
-                </div>
-                {completedArtifact?.apkCheckInfo && (
-                  <div className="space-y-0.5 mt-1">
-                    <p className="text-xs text-[#01875F] font-medium">
-                      تم التحقق من سلامة بنية APK بنجاح
-                      {completedArtifact.apkCheckInfo.isSignedApk
-                        ? ` · حزمة موقّعة رقمياً (${completedArtifact.apkCheckInfo.signatureScheme || 'APK Signature'})`
-                        : ' · تنبيه: لم يُرصد توقيع رقمي داخل الحزمة'}
-                    </p>
-                    {completedArtifact.apkCheckInfo.sha256 && (
-                      <p className="text-[11px] font-mono text-[#5F6368] break-all" dir="ltr">
-                        SHA-256: {completedArtifact.apkCheckInfo.sha256}
-                      </p>
-                    )}
-                    {completedArtifact.apkCheckInfo.signerCertSha256 && (
-                      <p className="text-[11px] font-mono text-[#5F6368] break-all" dir="ltr">
-                        Signer Cert SHA-256: {completedArtifact.apkCheckInfo.signerCertSha256}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {(installState.stage === 'verifying' ||
-              installState.stage === 'downloading' ||
-              installState.stage === 'launching') && (
-              <div className="space-y-1.5 max-w-md">
-                <div className="w-full h-2.5 bg-[#E8EAED] rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-[#01875F] transition-all duration-150"
-                    style={{ width: `${installState.percent}%` }}
-                  />
-                </div>
-                {installState.totalBytes > 0 && (
-                  <p className="text-[11px] text-[#5F6368] tabular-nums" dir="ltr">
-                    {(installState.downloadedBytes / 1048576).toFixed(2)} MB /{' '}
-                    {(installState.totalBytes / 1048576).toFixed(2)} MB ({installState.percent}%)
-                  </p>
-                )}
-              </div>
-            )}
-
-            {installState.stage === 'ready' && completedArtifact && (
-              <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void handleLaunchInstallerNow()}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-xl transition-colors shadow-xs"
-                >
-                  <Smartphone className="w-4 h-4" />
-                  <span>فتح مُثبّت الحزم الآن (دون دخول ملفات الهاتف)</span>
-                </button>
-                {installerLaunchedNotice && (
-                  <span className="text-xs font-medium text-[#01875F]">
-                    {installerLaunchedNotice}
-                  </span>
-                )}
-              </div>
-            )}
-
-            <div className="p-3.5 bg-white border border-[#E8EAED] rounded-xl space-y-2 text-xs text-[#3C4043] leading-relaxed">
-              <p className="font-semibold text-[#202124]">
-                التثبيت المباشر فور اكتمال التحميل:
-              </p>
-              <ol className="list-decimal list-inside space-y-1 text-[#5F6368]">
-                <li>
-                  فور وصول التحميل إلى 100% يتم تمرير ملف APK تلقائياً إلى المتصفح والنظام؛ اضغط <strong>«فتح»</strong> في الشريط الفوري الظاهر بالأسفل أو زر <strong>«فتح مُثبّت الحزم الآن»</strong> أعلاه دون الحاجة لفتح مدير ملفات الهاتف.
-                </li>
-                <li>
-                  عند ظهور رسالة المتصفح المعتادة («قد يكون هذا الملف ضارًا»)، اختر <strong>«التنزيل على أي حال»</strong> إذا كنت تثق بالمطور.
-                </li>
-                <li>
-                  إذا طلب النظام إذن التثبيت من مصادر خارجية، اختر <strong>«الإعدادات»</strong> ← فعّل <strong>«السماح من هذا المصدر»</strong>، ثم اضغط <strong>«تثبيت»</strong>.
-                </li>
-              </ol>
-              {completedArtifact?.apkCheckInfo?.viaBlob && (
-                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2">
-                  ملاحظة الاستضافة: تم تجهيز الحزمة من الذاكرة المحلية على الاستضافة الثابتة؛ للحصول على رابط HTTPS مباشر عابر للأجهزة وتقليل تحذيرات التنزيل، يُنصح برفع التطبيق عبر خادم Play55 الكامل أو إضافة رابط توزيع HTTPS موثوق.
-                </p>
-              )}
-            </div>
+          <div className="flex flex-col items-center gap-2 p-3 bg-white border border-[#E8EAED] rounded-xl shrink-0">
+            <img
+              src={qrDataUrl}
+              alt={`رمز QR لتثبيت ${app.name}`}
+              className="w-36 h-36"
+            />
+            <span className="text-xs text-[#5F6368] inline-flex items-center gap-1">
+              <Smartphone className="w-3.5 h-3.5 text-[#01875F]" />
+              <span>امسح من هاتفك للتثبيت</span>
+            </span>
           </div>
-
-          {showQrPanel && qrDataUrl && (
-            <div className="flex flex-col items-center gap-2 p-3 bg-white border border-[#E8EAED] rounded-xl shrink-0">
-              <img
-                src={qrDataUrl}
-                alt={`رمز QR لتثبيت ${app.name}`}
-                className="w-36 h-36"
-              />
-              <span className="text-xs text-[#5F6368] inline-flex items-center gap-1">
-                <Smartphone className="w-3.5 h-3.5 text-[#01875F]" />
-                <span>امسح من هاتفك للتثبيت</span>
-              </span>
-            </div>
-          )}
         </section>
       )}
 
       {/* 4-Column Storefront Metrics Strip */}
       <section className="grid grid-cols-2 sm:grid-cols-4 border border-[#E8EAED] rounded-2xl divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-[#E8EAED] bg-white">
-        <div className="p-4 sm:p-5 text-center space-y-1">
+        <button
+          type="button"
+          onClick={scrollToReviews}
+          className="p-4 sm:p-5 text-center space-y-1 hover:bg-[#F8F9FA] transition-colors rounded-tr-2xl sm:rounded-r-2xl cursor-pointer focus-visible:outline-2 focus-visible:outline-[#01875F]"
+        >
           <div className="flex items-center justify-center gap-1 text-lg font-bold text-[#202124] tabular-nums">
             <span>{app.averageRating > 0 ? app.averageRating.toFixed(1) : 'جديد'}</span>
             <Star className="w-4 h-4 fill-[#01875F] text-[#01875F]" />
           </div>
-          <p className="text-xs text-[#5F6368] tabular-nums">{app.reviewCount} مراجعة</p>
-        </div>
+          <p className="text-xs text-[#01875F] font-medium tabular-nums underline-offset-2 hover:underline">
+            {app.reviewCount} مراجعة · قيّم الآن
+          </p>
+        </button>
 
         <div className="p-4 sm:p-5 text-center space-y-1">
           <div className="text-lg font-bold text-[#202124] tabular-nums" dir="ltr">
@@ -824,36 +716,84 @@ export function AppDetailView({
         </div>
       </section>
 
-      {/* Promotional Screenshots Gallery */}
+      {/* Promotional & Visual Guide Screenshots Gallery */}
       {(() => {
         const resolvedShots = (app.screenshots || [])
           .map((shot) => resolveAssetUrl(shot))
           .filter((resolvedShot) => Boolean(resolvedShot) && !brokenShots[resolvedShot]);
-        if (resolvedShots.length === 0) return null;
         return (
           <section className="space-y-4">
-            <h2 className="font-display text-lg font-bold text-[#202124]">
-              الصور الترويجية للتطبيق
-            </h2>
-            <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar">
-              {resolvedShots.map((resolvedShot, idx) => (
-                <button
-                  key={`${resolvedShot}-${idx}`}
-                  type="button"
-                  onClick={() => setLightboxImage(resolvedShot)}
-                  className="group relative shrink-0 w-72 sm:w-96 aspect-video rounded-2xl overflow-hidden border border-[#E8EAED] bg-[#F8F9FA] focus-visible:outline-2 focus-visible:outline-[#01875F]"
-                >
-                  <img
-                    src={resolvedShot}
-                    alt={`صورة ترويجية ${idx + 1} لتطبيق ${app.name}`}
-                    referrerPolicy="no-referrer"
-                    onError={() =>
-                      setBrokenShots((prev) => ({ ...prev, [resolvedShot]: true }))
-                    }
-                    className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
-                  />
-                </button>
-              ))}
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="font-display text-lg font-bold text-[#202124]">
+                الصور الترويجية والتوجيهية للتطبيق
+              </h2>
+              {resolvedShots.length > 0 && (
+                <span className="text-xs text-[#5F6368] tabular-nums">
+                  {resolvedShots.length} صورة للمعاينة
+                </span>
+              )}
+            </div>
+
+            {resolvedShots.length > 0 && (
+              <div className="flex gap-4 overflow-x-auto pb-2 no-scrollbar">
+                {resolvedShots.map((resolvedShot, idx) => (
+                  <button
+                    key={`${resolvedShot}-${idx}`}
+                    type="button"
+                    onClick={() => setLightboxImage(resolvedShot)}
+                    className="group relative shrink-0 w-72 sm:w-96 aspect-video rounded-2xl overflow-hidden border border-[#E8EAED] bg-[#F8F9FA] focus-visible:outline-2 focus-visible:outline-[#01875F]"
+                  >
+                    <img
+                      src={resolvedShot}
+                      alt={`صورة ترويجية وتوجيهية ${idx + 1} لتطبيق ${app.name}`}
+                      referrerPolicy="no-referrer"
+                      onError={() =>
+                        setBrokenShots((prev) => ({ ...prev, [resolvedShot]: true }))
+                      }
+                      className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
+                    />
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Visual Step-by-Step User Orientation Guide */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="flex items-center gap-3 p-3.5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl">
+                <span className="w-8 h-8 rounded-xl bg-[#01875F] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                  1
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#202124]">تنزيل APK المباشر</p>
+                  <p className="text-[11px] text-[#5F6368] leading-snug">
+                    اضغط زر «تثبيت التطبيق» ليتم فحص الحزمة وتنزيلها فوراً.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 p-3.5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl">
+                <span className="w-8 h-8 rounded-xl bg-[#01875F] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                  2
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#202124]">تشغيل مُثبّت النظام تلقائياً</p>
+                  <p className="text-[11px] text-[#5F6368] leading-snug">
+                    عند اكتمال 100% اضغط «فتح» لتثبيت التطبيق بدون دخول ملفات الهاتف.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 p-3.5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl">
+                <AppIcon
+                  src={app.iconUrl}
+                  alt={app.name}
+                  className="w-8 h-8 rounded-xl shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#202124]">تأكيد الأمان والتشغيل</p>
+                  <p className="text-[11px] text-[#5F6368] leading-snug">
+                    اختر «التثبيت من هذا المصدر» إذا طُلب منك، ثم استمتع بالتطبيق.
+                  </p>
+                </div>
+              </div>
             </div>
           </section>
         );
@@ -873,6 +813,67 @@ export function AppDetailView({
               <p className="text-sm text-[#5F6368] leading-relaxed">{app.whatsNew}</p>
             </div>
           )}
+
+          {(() => {
+            const versionsList: AppVersionRecord[] =
+              app.versionHistory && app.versionHistory.length > 0
+                ? app.versionHistory
+                : [
+                    {
+                      id: app.id,
+                      versionName: app.versionName,
+                      versionCode: app.versionCode,
+                      sizeMB: app.sizeMB,
+                      apkFilename: app.apkFilename || `${app.packageName}.apk`,
+                      apkSha256: app.apkSha256,
+                      whatsNew: app.whatsNew,
+                      releasedAt: app.updatedAt || app.createdAt,
+                    },
+                  ];
+            return (
+              <div className="p-5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <History className="w-4 h-4 text-[#01875F]" />
+                    <h3 className="text-sm font-bold text-[#202124]">سجل الإصدارات المستضافة</h3>
+                  </div>
+                  <span className="text-[11px] text-[#5F6368] tabular-nums">
+                    {versionsList.length} إصدار
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {versionsList.map((ver, idx) => (
+                    <div
+                      key={`${ver.id}-${idx}`}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-white border border-[#E8EAED] rounded-xl text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-[#202124]" dir="ltr">
+                            v{ver.versionName} ({ver.versionCode})
+                          </span>
+                          {idx === 0 && (
+                            <span className="text-[10px] font-semibold bg-[#E6F4EA] text-[#01875F] px-2 py-0.5 rounded-md">
+                              الإصدار الأحدث
+                            </span>
+                          )}
+                          <span className="text-[11px] text-[#5F6368] tabular-nums" dir="ltr">
+                            {ver.sizeMB.toFixed(1)} MB
+                          </span>
+                        </div>
+                        {ver.whatsNew && (
+                          <p className="text-[11px] text-[#5F6368] leading-relaxed">{ver.whatsNew}</p>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-[#5F6368] shrink-0">
+                        {formatArabicDate(ver.releasedAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         <aside className="p-5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-4 h-fit">
@@ -882,6 +883,12 @@ export function AppDetailView({
               <dt className="text-[#5F6368]">رقم الإصدار</dt>
               <dd className="font-mono text-xs text-[#202124] tabular-nums" dir="ltr">
                 {app.versionName} ({app.versionCode})
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 py-1.5 border-b border-[#E8EAED]">
+              <dt className="text-[#5F6368]">استضافة الحزمة</dt>
+              <dd className="text-[#01875F] font-semibold text-xs">
+                خوادم {STORE_NAME} المباشرة
               </dd>
             </div>
             <div className="flex items-center justify-between gap-4 py-1.5 border-b border-[#E8EAED]">
@@ -935,8 +942,8 @@ export function AppDetailView({
       </section>
 
       {/* Ratings & Reviews Section */}
-      <section className="pt-8 border-t border-[#E8EAED] space-y-8">
-        <div className="flex items-center justify-between gap-4">
+      <section id="reviews-section" className="pt-8 border-t border-[#E8EAED] space-y-8">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <h2 className="font-display text-xl font-bold text-[#202124]">التقييمات والمراجعات</h2>
           <span className="text-xs text-[#5F6368]">آراء المستخدمين الموثقة حول التجربة الفعلية</span>
         </div>

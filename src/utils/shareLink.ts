@@ -13,14 +13,7 @@ const VALID_CATEGORIES = new Set<AppCategory>([
   'الألعاب',
 ]);
 
-export const FALLBACK_APP_IDS = new Set<string>([
-  'app-atlas-tasks',
-  'app-qalam-docs',
-  'app-sada-audio',
-  'app-nabd-finance',
-  'app-bayan-learn',
-  'app-mirat-camera',
-]);
+export const FALLBACK_APP_IDS = new Set<string>();
 
 export function isValidAppId(id: string): boolean {
   return VALID_APP_ID_RE.test(id);
@@ -31,7 +24,7 @@ export function isValidShortCode(code: string): boolean {
 }
 
 /**
- * Deterministic short code derived from app.id so updates preserve the exact same short URL.
+ * Deterministic compact 6-char short code derived from app.id so updates preserve the exact same short URL.
  */
 export function generateShortCodeForAppId(appId: string): string {
   const clean = appId.trim() || 'app';
@@ -43,9 +36,9 @@ export function generateShortCodeForAppId(appId: string): string {
     h1 = Math.imul(h1, 0x01000193) >>> 0;
     h2 = (Math.imul(h2 ^ ch, 0x85ebca6b) + i) >>> 0;
   }
-  const part1 = h1.toString(36).padStart(4, '0').slice(0, 4);
-  const part2 = h2.toString(36).padStart(3, '0').slice(0, 3);
-  return `p${part1}${part2}`.slice(0, 8);
+  const part1 = h1.toString(36).padStart(3, '0').slice(0, 3);
+  const part2 = h2.toString(36).padStart(2, '0').slice(0, 2);
+  return `o${part1}${part2}`.slice(0, 6);
 }
 
 function cleanExtractedAppId(raw: string | null): string | null {
@@ -64,10 +57,15 @@ export function extractAppIdFromLocation(href?: string): string | null {
   try {
     const rawHref = href ?? (typeof window !== 'undefined' ? window.location.href : '');
     if (!rawHref) return null;
-    const url = new URL(rawHref, 'https://play55.local');
+    const url = new URL(rawHref, 'https://omran-play-store.local');
 
     const queryId = cleanExtractedAppId(url.searchParams.get('app'));
     if (queryId) return queryId;
+
+    const pathMatch = /(?:^|\/)(?:apps|app)\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(url.pathname);
+    if (pathMatch?.[1] && isValidAppId(pathMatch[1])) {
+      return pathMatch[1];
+    }
 
     const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
     if (!hash) return null;
@@ -76,6 +74,11 @@ export function extractAppIdFromLocation(href?: string): string | null {
       const hashParams = new URLSearchParams(hash.slice(2));
       const fromHashPath = cleanExtractedAppId(hashParams.get('app'));
       if (fromHashPath) return fromHashPath;
+    }
+
+    const hashPathMatch = /^\/?(?:apps|app)\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(hash);
+    if (hashPathMatch?.[1] && isValidAppId(hashPathMatch[1])) {
+      return hashPathMatch[1];
     }
 
     if (hash.includes('app=') && !hash.startsWith('p55=') && !hash.startsWith('p55z=')) {
@@ -94,7 +97,7 @@ export function extractShortCodeFromLocation(href?: string): string | null {
   try {
     const rawHref = href ?? (typeof window !== 'undefined' ? window.location.href : '');
     if (!rawHref) return null;
-    const url = new URL(rawHref, 'https://play55.local');
+    const url = new URL(rawHref, 'https://omran-play-store.local');
 
     const queryShort = cleanExtractedShortCode(url.searchParams.get('s'));
     if (queryShort) return queryShort;
@@ -123,8 +126,15 @@ export function extractShortCodeFromLocation(href?: string): string | null {
 
 export function getAppBasePathname(pathname?: string): string {
   const raw = pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '/');
-  const stripped = raw.replace(/\/s\/[a-zA-Z0-9_-]+\/?$/, '/');
-  return stripped || '/';
+  const stripped = raw.replace(/\/(?:s|apps|app)\/[a-zA-Z0-9_-]+\/?$/, '/');
+  if (!stripped) return '/';
+  return stripped.endsWith('/') ? stripped : `${stripped}/`;
+}
+
+export function resolveStorePath(relativePath: string): string {
+  const cleanRel = relativePath.replace(/^\.\//, '').replace(/^\/+/, '');
+  const basePath = typeof window !== 'undefined' ? getAppBasePathname(window.location.pathname) : '/';
+  return `${basePath}${cleanRel}`;
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -196,7 +206,7 @@ function sanitizeHttpsUrl(raw?: string): string | undefined {
 
 function sanitizeImageRefForHash(url: string, maxDataLen: number): string {
   if (!url || typeof url !== 'string') return '';
-  const trimmed = url.trim().replace(/^\/Play55(?=\/)/i, '');
+  const trimmed = url.trim().replace(/^\/(?:Play55|Omran-?play-?store)(?=\/)/i, '');
   if (trimmed.startsWith('data:')) {
     return trimmed.length <= maxDataLen ? trimmed : '';
   }
@@ -355,6 +365,29 @@ function hydrateSnapshotPayload(
 }
 
 /**
+ * Builds the canonical permanent internal app page URL on our store's own domain:
+ * - Full-stack server: https://host/apps/APP_ID
+ * - Static fallback: https://host/?app=APP_ID
+ */
+export function buildCanonicalAppPageUrl(
+  app: StoreApp,
+  opts?: ShortLinkBuildOptions
+): string {
+  const origin =
+    opts?.originOverride ??
+    (typeof window !== 'undefined' ? window.location.origin : 'https://omran-play-store.local');
+  const rawPath =
+    opts?.pathnameOverride ??
+    (typeof window !== 'undefined' ? getAppBasePathname(window.location.pathname) : '/');
+  const pathname = rawPath.endsWith('/') ? rawPath : `${rawPath}/`;
+  if (app.serverSynced || opts?.serverOnline || opts?.preferPathShortLink) {
+    const cleanBase = pathname === '/' ? '' : pathname.replace(/\/$/, '');
+    return `${origin}${cleanBase}/apps/${encodeURIComponent(app.id)}`;
+  }
+  return `${origin}${pathname}?app=${encodeURIComponent(app.id)}`;
+}
+
+/**
  * Builds the shortest possible direct share URL for an app:
  * - Full-stack server: https://host/s/CODE (embeds OpenGraph app image on the server)
  * - Cloud-synced (Firestore): https://host/path/?s=CODE (resolves /shortLinks/CODE with app image)
@@ -372,7 +405,7 @@ export function buildPermanentAppShareUrl(
 
   const origin =
     opts.originOverride ??
-    (typeof window !== 'undefined' ? window.location.origin : 'https://play55.local');
+    (typeof window !== 'undefined' ? window.location.origin : 'https://omran-play-store.local');
   const rawPath =
     opts.pathnameOverride ??
     (typeof window !== 'undefined' ? getAppBasePathname(window.location.pathname) : '/');

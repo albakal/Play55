@@ -34,10 +34,9 @@ export function StoreHeader({ activeTab, onSelectTab }: StoreHeaderProps) {
               />
             </svg>
           </span>
-          <span className="font-display text-base sm:text-lg font-bold tracking-tight flex items-center gap-1.5">
-            <span className="text-[#01875F]">Play55</span>
-            <span className="hidden xs:inline text-[#DADCE0]" aria-hidden="true">|</span>
-            <span className="text-sm sm:text-base font-semibold text-[#202124]">متجر تطبيقات بلس</span>
+          <span className="font-display text-base sm:text-lg font-bold tracking-tight flex items-center gap-1.5" dir="ltr">
+            <span className="text-[#01875F]">Omran</span>
+            <span className="text-[#202124]">play store</span>
           </span>
         </button>
 
@@ -85,7 +84,7 @@ export function StoreHeader({ activeTab, onSelectTab }: StoreHeaderProps) {
                 : 'border-transparent hover:text-[#202124]'
             }`}
           >
-            استوديو المطورين
+            لوحة التحكم
           </button>
         </nav>
 

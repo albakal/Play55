@@ -6,7 +6,18 @@ import multer from 'multer';
 import JSZip from 'jszip';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
-import type { AppCategory, ReviewItem, ShortLinkRecord, StoreApp } from './src/types.ts';
+import type {
+  AppCategory,
+  AppVersionRecord,
+  ReviewItem,
+  ShortLinkRecord,
+  StoreApp,
+} from './src/types.ts';
+import {
+  ADMIN_EMAIL,
+  LEGACY_DEMO_APP_IDS,
+  STORE_NAME,
+} from './src/config/storeConfig.ts';
 import {
   inspectApkSignatureDetails,
   signUnsignedApkBuffer,
@@ -177,6 +188,20 @@ function saveUsers(usersList: StoredUser[]): Promise<void> {
 
 let usersDb = loadUsers();
 
+const EFFECTIVE_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || ADMIN_EMAIL).trim().toLowerCase();
+
+function isServerAdminEmail(email?: string | null): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase() === EFFECTIVE_ADMIN_EMAIL;
+}
+
+function verifyEnvAdminPassword(password: string): boolean {
+  const envPassword = process.env.ADMIN_PASSWORD;
+  if (!envPassword || !password) return false;
+  const expectedDigest = crypto.createHash('sha256').update(envPassword, 'utf8').digest();
+  const providedDigest = crypto.createHash('sha256').update(password, 'utf8').digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
 function hashPassword(password: string): { salt: string; hash: string } {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -300,7 +325,7 @@ function hasSafeCookieMutationOrigin(req: express.Request): boolean {
     return true;
   }
   const customHeader = String(req.headers['x-requested-with'] || '');
-  if (customHeader === 'Play55' || customHeader === 'XMLHttpRequest') {
+  if (customHeader === 'Play55' || customHeader === 'OmranPlayStore' || customHeader === 'XMLHttpRequest') {
     return true;
   }
   const origin = req.headers.origin;
@@ -365,21 +390,6 @@ interface ApkInspectionResult {
   signerCertSha256?: string;
   sha256: string;
   error?: string;
-}
-
-function sanitizeHttpsApkUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 500) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-      return undefined;
-    }
-    return parsed.toString();
-  } catch {
-    return undefined;
-  }
 }
 
 async function inspectApkBuffer(buffer: Buffer): Promise<ApkInspectionResult> {
@@ -450,9 +460,9 @@ function generateShortCodeForAppId(appId: string): string {
     h1 = Math.imul(h1, 0x01000193) >>> 0;
     h2 = (Math.imul(h2 ^ ch, 0x85ebca6b) + i) >>> 0;
   }
-  const part1 = h1.toString(36).padStart(4, '0').slice(0, 4);
-  const part2 = h2.toString(36).padStart(3, '0').slice(0, 3);
-  return `p${part1}${part2}`.slice(0, 8);
+  const part1 = h1.toString(36).padStart(3, '0').slice(0, 3);
+  const part2 = h2.toString(36).padStart(2, '0').slice(0, 2);
+  return `o${part1}${part2}`.slice(0, 6);
 }
 
 function upsertServerShortLink(database: StoreDatabase, storeApp: StoreApp, overrideIcon?: string): ShortLinkRecord {
@@ -514,367 +524,7 @@ function computeRatingStats(reviews: ReviewItem[]) {
 }
 
 function buildInitialSeed(): StoreDatabase {
-  const now = new Date().toISOString();
-  const daysAgo = (d: number) => new Date(Date.now() - d * 86400_000).toISOString();
-
-  const apps: StoreApp[] = [
-    {
-      id: 'app-atlas-tasks',
-      name: 'أطلس المهام والتخطيط',
-      developer: 'استوديو مدار للتقنية',
-      category: 'الإنتاجية',
-      shortDescription: 'تنظيم المهام اليومية والمشاريع الجماعية بتجربة سريعة ومزامنة فورية بدون اتصال.',
-      fullDescription:
-        'تطبيق أطلس هو مساحتك المتكاملة لإدارة المهام اليومية، جدولة المواعيد، وتتبع المشاريع الشخصية ومشاريع العمل بسلاسة تامة.\n\nالمميزات الرئيسية:\n• تقويم ذكي يدعم التقويمين الهجري والميلادي مع تنبيهات دقيقة.\n• قوائم مهام متدرجة مع إمكانية العمل الكامل دون اتصال بالإنترنت.\n• تصميم مادي مريح للعين يدعم الوضعين الفاتح والداكن.\n• خفيف الوزن ولا يستهلك البطارية في الخلفية.',
-      whatsNew: 'تحسين سرعة فتح القوائم بنسبة 40%، وإضافة ويدجت تفاعلي للشاشة الرئيسية على أندرويد 14.',
-      packageName: 'com.madar.atlas.tasks',
-      versionName: '3.4.2',
-      versionCode: '342',
-      minAndroid: 'Android 8.0+',
-      ageRating: '+3',
-      sizeMB: 18.6,
-      iconUrl: './media/store/app_icon_atlas_1795812501468.jpg',
-      screenshots: [
-        './media/store/promo_screen_productivity_1795812503448.jpg',
-        './media/store/hero_banner_store_1795812501251.jpg',
-      ],
-      apkFilename: '',
-      hasCustomApk: false,
-      permissionsCount: 4,
-      downloads: 84200,
-      averageRating: 4.8,
-      reviewCount: 4,
-      ratingDistribution: { 5: 3, 4: 1, 3: 0, 2: 0, 1: 0 },
-      featured: true,
-      createdAt: daysAgo(45),
-      updatedAt: daysAgo(2),
-    },
-    {
-      id: 'app-qalam-docs',
-      name: 'قلم للماسح والملفات',
-      developer: 'دار البيان الرقمية',
-      category: 'الأعمال',
-      shortDescription: 'مسح المستندات ضوئياً بدقة فائقة وتحويلها إلى PDF مع التوقيع الإلكتروني الفوري.',
-      fullDescription:
-        'حوّل كاميرا هاتفك إلى ماسح ضوئي احترافي للمستندات والفواتير والعقود. يتعرف تطبيق قلم تلقائياً على حواف الورق ويصحح الإضاءة والمنظور خلال ثوانٍ.\n\nالمميزات الرئيسية:\n• قص تلقائي ذكي وتنقية النصوص العربية والإنجليزية.\n• دمج وتقسيم ملفات PDF وحمايتها بكلمة مرور.\n• إضافة التوقيع اليدوي والأختام الرقمية مباشرة على المستندات.\n• حفظ ومشاركة فورية بدون علامات مائية مزعجة.',
-      whatsNew: 'إضافة وضع المسح المتعدد للكتب والمجلات وتحسين دقة التعرف على الحواف.',
-      packageName: 'com.bayan.qalam.scanner',
-      versionName: '2.8.0',
-      versionCode: '280',
-      minAndroid: 'Android 9.0+',
-      ageRating: '+3',
-      sizeMB: 24.3,
-      iconUrl: './media/store/app_icon_qalam_1795812502461.jpg',
-      screenshots: [
-        './media/store/promo_screen_productivity_1795812503448.jpg',
-      ],
-      apkFilename: '',
-      hasCustomApk: false,
-      permissionsCount: 5,
-      downloads: 61500,
-      averageRating: 4.7,
-      reviewCount: 3,
-      ratingDistribution: { 5: 2, 4: 1, 3: 0, 2: 0, 1: 0 },
-      featured: false,
-      createdAt: daysAgo(30),
-      updatedAt: daysAgo(4),
-    },
-    {
-      id: 'app-sada-audio',
-      name: 'صدى بودكاست واستوديو الصوت',
-      developer: 'موجة للوسائط',
-      category: 'الصوتيات',
-      shortDescription: 'مشغل بودكاست ذكي ومسجل صوت احترافي مع عزل الضوضاء ومعادل صوتي متقدم.',
-      fullDescription:
-        'استمتع بالاستماع إلى آلاف الحلقات الصوتية والكتب المسموعة، أو سجّل حلقاتك الخاصة بجودة الاستوديو مباشرة من هاتفك.\n\nالمميزات الرئيسية:\n• عزل ذكي للضوضاء المحيطة أثناء التسجيل.\n• تحميل تلقائي للحلقات الجديدة للاستماع دون إنترنت.\n• مؤقت نوم ذكي وسرعات تشغيل متدرجة.\n• دعم كامل للتحكم عبر سماعات البلوتوث والسيارة.',
-      whatsNew: 'دعم صوتيات Lossless وتحديث واجهة المشغل المصغر.',
-      packageName: 'com.mawja.sada.audio',
-      versionName: '4.1.5',
-      versionCode: '415',
-      minAndroid: 'Android 8.0+',
-      ageRating: '+12',
-      sizeMB: 31.2,
-      iconUrl: './media/store/app_icon_sada_1795812502435.jpg',
-      screenshots: [
-        './media/store/promo_screen_audio_1795812504131.jpg',
-      ],
-      apkFilename: '',
-      hasCustomApk: false,
-      permissionsCount: 6,
-      downloads: 112400,
-      averageRating: 4.7,
-      reviewCount: 3,
-      ratingDistribution: { 5: 2, 4: 1, 3: 0, 2: 0, 1: 0 },
-      featured: false,
-      createdAt: daysAgo(60),
-      updatedAt: daysAgo(1),
-    },
-    {
-      id: 'app-nabd-finance',
-      name: 'نبض لإدارة المصروفات',
-      developer: 'حلول ذكية المالية',
-      category: 'الأدوات',
-      shortDescription: 'تتبع الميزانية الشهرية، الفواتير، والأهداف الادخارية برسوم بيانية واضحة وآمنة.',
-      fullDescription:
-        'تطبيق نبض يساعدك على فهم أين تذهب أموالك شهرياً وتحديد أهداف ادخارية واقعية دون تعقيد محاسبي.\n\n• تصنيف تلقائي للمصروفات اليومية.\n• تقارير شهرية مفصلة قابلة للتصدير.\n• حماية بالبصمة وبيانات مشفرة محلياً على جهازك بالكامل.',
-      whatsNew: 'إضافة ميزة الميزانيات المشتركة للعائلة وتنبيهات الفواتير الدورية.',
-      packageName: 'com.smartfin.nabd.budget',
-      versionName: '1.9.4',
-      versionCode: '194',
-      minAndroid: 'Android 8.0+',
-      ageRating: '+3',
-      sizeMB: 14.8,
-      iconUrl: './api/brand-icon/nabd',
-      screenshots: [
-        './media/store/promo_screen_productivity_1795812503448.jpg',
-      ],
-      apkFilename: '',
-      hasCustomApk: false,
-      permissionsCount: 3,
-      downloads: 43900,
-      averageRating: 4.5,
-      reviewCount: 2,
-      ratingDistribution: { 5: 1, 4: 1, 3: 0, 2: 0, 1: 0 },
-      featured: false,
-      createdAt: daysAgo(20),
-      updatedAt: daysAgo(5),
-    },
-    {
-      id: 'app-bayan-learn',
-      name: 'بيان للغات والبطاقات الذكية',
-      developer: 'أكاديمية أفق التعليمية',
-      category: 'التعليم',
-      shortDescription: 'تعلّم اللغات والمفاهيم العلمية بنظام التكرار المتباعد والنطق الصوتي الدقيق.',
-      fullDescription:
-        'اعتمد على منهجية التكرار المتباعد المثبتة علمياً لتثبيت المفردات والقواعد في الذاكرة طويلة المدى خلال 10 دقائق يومياً فقط.\n\n• أكثر من 5,000 بطاقة تعليمية مصنفة حسب المستوى.\n• تحديات يومية وإحصائيات دقيقة للتقدم.\n• يعمل بسلاسة دون الحاجة لاتصال دائم بالإنترنت.',
-      whatsNew: 'إضافة مسار تعلم البرمجة والمصطلحات التقنية.',
-      packageName: 'com.ofoq.bayan.learn',
-      versionName: '2.2.1',
-      versionCode: '221',
-      minAndroid: 'Android 7.0+',
-      ageRating: '+3',
-      sizeMB: 22.0,
-      iconUrl: './api/brand-icon/bayan',
-      screenshots: [
-        './media/store/hero_banner_store_1795812501251.jpg',
-      ],
-      apkFilename: '',
-      hasCustomApk: false,
-      permissionsCount: 2,
-      downloads: 37800,
-      averageRating: 4.5,
-      reviewCount: 2,
-      ratingDistribution: { 5: 1, 4: 1, 3: 0, 2: 0, 1: 0 },
-      featured: false,
-      createdAt: daysAgo(15),
-      updatedAt: daysAgo(3),
-    },
-    {
-      id: 'app-mirat-camera',
-      name: 'عدسة برو للتصوير اليدوي',
-      developer: 'استوديو ضوء للبصريات',
-      category: 'التصوير',
-      shortDescription: 'تحكم يدوي كامل بسرعة الغالق، ISO، والتصوير بصيغة RAW مع فلاتر سينمائية.',
-      fullDescription:
-        'أطلق قدرات كاميرا هاتفك الحقيقية مع تحكم احترافي كامل في التعريض، التركيز البؤري اليدوي، وتصوير الفيديو بمعدل إطارات ثابت.\n\n• دعم صيغة DNG RAW غير المضغوطة.\n• رسم بياني حي للإضاءة (Histogram).\n• فلاتر ألوان متوازنة مصممة للتصوير المعماري والطبيعي.',
-      whatsNew: 'تحسين معالجة الإضاءة الليلية وتقليل التشويش اللوني.',
-      packageName: 'com.daw.lenspro.camera',
-      versionName: '5.0.2',
-      versionCode: '502',
-      minAndroid: 'Android 10+',
-      ageRating: '+3',
-      sizeMB: 36.4,
-      iconUrl: './api/brand-icon/lens',
-      screenshots: [
-        './media/store/hero_banner_store_1795812501251.jpg',
-      ],
-      apkFilename: '',
-      hasCustomApk: false,
-      permissionsCount: 4,
-      downloads: 52100,
-      averageRating: 5.0,
-      reviewCount: 2,
-      ratingDistribution: { 5: 2, 4: 0, 3: 0, 2: 0, 1: 0 },
-      featured: false,
-      createdAt: daysAgo(10),
-      updatedAt: now,
-    },
-  ];
-
-  const reviews: ReviewItem[] = [
-    {
-      id: 'rev-1',
-      appId: 'app-atlas-tasks',
-      authorName: 'عبدالله المنصور',
-      rating: 5,
-      comment: 'أفضل تطبيق لتنظيم مهام عملي اليومية، خفيف جداً على الهاتف والواجهة العربية متقنة للغاية.',
-      createdAt: daysAgo(3),
-      helpfulCount: 28,
-    },
-    {
-      id: 'rev-2',
-      appId: 'app-atlas-tasks',
-      authorName: 'سارة العتيبي',
-      rating: 5,
-      comment: 'التثبيت المباشر كان سريعاً، وأعجبني دعم التقويم الهجري والميلادي مع التنبيهات الدقيقة.',
-      createdAt: daysAgo(7),
-      helpfulCount: 15,
-    },
-    {
-      id: 'rev-3',
-      appId: 'app-atlas-tasks',
-      authorName: 'خالد الحربي',
-      rating: 4,
-      comment: 'ممتاز ومستقر جداً، أتمنى إضافة مزامنة مع تقويم العمل في التحديث القادم.',
-      createdAt: daysAgo(12),
-      helpfulCount: 9,
-    },
-    {
-      id: 'rev-4',
-      appId: 'app-atlas-tasks',
-      authorName: 'نورة القحطاني',
-      rating: 5,
-      comment: 'أستخدمه يومياً لمتابعة مشاريع الفريق. لا غنى عنه في هاتفي.',
-      createdAt: daysAgo(18),
-      helpfulCount: 6,
-    },
-    {
-      id: 'rev-5',
-      appId: 'app-qalam-docs',
-      authorName: 'طارق الزهراني',
-      rating: 5,
-      comment: 'جودة المسح الضوئي مبهرة وتغنيني تماماً عن الماسح المكتبي.',
-      createdAt: daysAgo(4),
-      helpfulCount: 19,
-    },
-    {
-      id: 'rev-6',
-      appId: 'app-qalam-docs',
-      authorName: 'منى الشمري',
-      rating: 5,
-      comment: 'ميزة التوقيع على العقود وحفظها بصيغة PDF بدون علامة مائية ممتازة جداً.',
-      createdAt: daysAgo(9),
-      helpfulCount: 11,
-    },
-    {
-      id: 'rev-7',
-      appId: 'app-qalam-docs',
-      authorName: 'وليد الدوسري',
-      rating: 4,
-      comment: 'دقيق وسريع، خاصية قص الحواف تعمل بكفاءة عالية.',
-      createdAt: daysAgo(14),
-      helpfulCount: 4,
-    },
-    {
-      id: 'rev-8',
-      appId: 'app-sada-audio',
-      authorName: 'فيصل الغامدي',
-      rating: 5,
-      comment: 'عزل الضوضاء أثناء التسجيل خارق فعلاً وجودة الصوت نقية.',
-      createdAt: daysAgo(2),
-      helpfulCount: 31,
-    },
-    {
-      id: 'rev-9',
-      appId: 'app-sada-audio',
-      authorName: 'ريم السالم',
-      rating: 5,
-      comment: 'تصميم المشغل مريح جداً أثناء القيادة والتحكم بالسرعة ممتاز.',
-      createdAt: daysAgo(6),
-      helpfulCount: 12,
-    },
-    {
-      id: 'rev-10',
-      appId: 'app-sada-audio',
-      authorName: 'أحمد المالكي',
-      rating: 4,
-      comment: 'تطبيق رائع للبودكاست، يعمل بسلاسة على أندرويد 14.',
-      createdAt: daysAgo(11),
-      helpfulCount: 5,
-    },
-    {
-      id: 'rev-11',
-      appId: 'app-nabd-finance',
-      authorName: 'ياسر العنزي',
-      rating: 5,
-      comment: 'ساعدني على ضبط مصاريف الشهر بوضوح وبساطة.',
-      createdAt: daysAgo(5),
-      helpfulCount: 14,
-    },
-    {
-      id: 'rev-12',
-      appId: 'app-nabd-finance',
-      authorName: 'هند البقمي',
-      rating: 4,
-      comment: 'الرسوم البيانية جميلة وسهلة الفهم، وتشفير البيانات محلياً مريح نفسياً.',
-      createdAt: daysAgo(8),
-      helpfulCount: 7,
-    },
-    {
-      id: 'rev-13',
-      appId: 'app-bayan-learn',
-      authorName: 'ماجد السبيعي',
-      rating: 5,
-      comment: 'نظام التكرار المتباعد فرق معي كثيراً في حفظ المصطلحات.',
-      createdAt: daysAgo(4),
-      helpfulCount: 10,
-    },
-    {
-      id: 'rev-14',
-      appId: 'app-bayan-learn',
-      authorName: 'لينا الشهري',
-      rating: 4,
-      comment: 'محتوى مرتب وتجربة مستخدم راقية ومجانية.',
-      createdAt: daysAgo(10),
-      helpfulCount: 6,
-    },
-    {
-      id: 'rev-15',
-      appId: 'app-mirat-camera',
-      authorName: 'زياد الفهد',
-      rating: 5,
-      comment: 'تصوير RAW مع التحكم اليدوي في سرعة الغالق أعطى صوري نقلة نوعية.',
-      createdAt: daysAgo(1),
-      helpfulCount: 22,
-    },
-    {
-      id: 'rev-16',
-      appId: 'app-mirat-camera',
-      authorName: 'دانة الرشيد',
-      rating: 5,
-      comment: 'الألوان السينمائية في التطبيق متوازنة وطبيعية جداً.',
-      createdAt: daysAgo(5),
-      helpfulCount: 13,
-    },
-  ];
-
-  // Sync exact calculated stats
-  for (const app of apps) {
-    const appReviews = reviews.filter((r) => r.appId === app.id);
-    const stats = computeRatingStats(appReviews);
-    app.averageRating = stats.averageRating;
-    app.reviewCount = stats.reviewCount;
-    app.ratingDistribution = stats.ratingDistribution;
-  }
-
-  const shortLinks: ShortLinkRecord[] = apps.map((a) => {
-    const code = generateShortCodeForAppId(a.id);
-    a.shortCode = code;
-    return {
-      code,
-      appId: a.id,
-      appName: a.name,
-      developer: a.developer,
-      shortDescription: a.shortDescription,
-      versionName: a.versionName,
-      iconUrl: a.iconUrl,
-      ...(a.screenshots?.[0] ? { previewImageUrl: a.screenshots[0] } : {}),
-      createdAt: a.createdAt,
-      updatedAt: a.updatedAt,
-    };
-  });
-
-  return { apps, reviews, shortLinks };
+  return { apps: [], reviews: [], shortLinks: [] };
 }
 
 function loadStore(): StoreDatabase {
@@ -890,16 +540,37 @@ function loadStore(): StoreDatabase {
       throw new Error('Invalid store format');
     }
     let dirty = false;
+
+    const filteredApps = parsed.apps.filter((a) => !LEGACY_DEMO_APP_IDS.has(a.id));
+    if (filteredApps.length !== parsed.apps.length) {
+      parsed.apps = filteredApps;
+      dirty = true;
+    }
+
+    const filteredReviews = parsed.reviews.filter((r) => !LEGACY_DEMO_APP_IDS.has(r.appId));
+    if (filteredReviews.length !== parsed.reviews.length) {
+      parsed.reviews = filteredReviews;
+      dirty = true;
+    }
+
     if (!Array.isArray(parsed.shortLinks)) {
       parsed.shortLinks = [];
       dirty = true;
-    }
-    for (const item of parsed.apps) {
-      if (!item.shortCode) {
-        item.shortCode = generateShortCodeForAppId(item.id);
+    } else {
+      const filteredLinks = parsed.shortLinks.filter((s) => !LEGACY_DEMO_APP_IDS.has(s.appId));
+      if (filteredLinks.length !== parsed.shortLinks.length) {
+        parsed.shortLinks = filteredLinks;
         dirty = true;
       }
-      if (!parsed.shortLinks.some((s) => s.appId === item.id)) {
+    }
+
+    for (const item of parsed.apps) {
+      const expectedCode = generateShortCodeForAppId(item.id);
+      if (!item.shortCode || item.shortCode !== expectedCode) {
+        item.shortCode = expectedCode;
+        dirty = true;
+      }
+      if (!parsed.shortLinks.some((s) => s.appId === item.id && s.code === item.shortCode)) {
         upsertServerShortLink(parsed, item);
         dirty = true;
       }
@@ -966,7 +637,7 @@ async function buildDynamicApkBuffer(app: StoreApp): Promise<Buffer> {
   zip.file('AndroidManifest.xml', manifestXml);
   zip.file(
     'META-INF/MANIFEST.MF',
-    `Manifest-Version: 1.0\r\nCreated-By: AppStorePlus\r\nPackage: ${app.packageName}\r\nVersion: ${app.versionName}\r\n`
+    `Manifest-Version: 1.0\r\nCreated-By: ${STORE_NAME}\r\nPackage: ${app.packageName}\r\nVersion: ${app.versionName}\r\n`
   );
   zip.file(
     'assets/app-info.json',
@@ -1051,6 +722,11 @@ async function startServer() {
       return;
     }
 
+    if (isServerAdminEmail(email)) {
+      res.status(403).json({ error: 'لا يمكن إنشاء هذا الحساب عبر التسجيل العام، يرجى استخدام تسجيل الدخول' });
+      return;
+    }
+
     if (usersDb.some((u) => u.email === email)) {
       res.status(409).json({ error: 'هذا البريد الإلكتروني مسجل مسبقاً، يرجى تسجيل الدخول' });
       return;
@@ -1079,6 +755,7 @@ async function startServer() {
         email: newUser.email,
         photoURL: null,
         provider: 'manual',
+        isAdmin: isServerAdminEmail(newUser.email),
       },
     });
   });
@@ -1091,6 +768,36 @@ async function startServer() {
 
     if (!email || !password) {
       res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور' });
+      return;
+    }
+
+    if (isServerAdminEmail(email) && process.env.ADMIN_PASSWORD) {
+      if (!verifyEnvAdminPassword(password)) {
+        res.status(401).json({ error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة' });
+        return;
+      }
+      const existingAdmin = usersDb.find((u) => u.email === email);
+      const adminUser: StoredUser = existingAdmin || {
+        uid: 'admin-store-owner',
+        displayName: `إدارة ${STORE_NAME}`,
+        email: EFFECTIVE_ADMIN_EMAIL,
+        salt: '',
+        passwordHash: '',
+        createdAt: new Date().toISOString(),
+      };
+      const token = signSessionToken(adminUser);
+      setSessionCookie(res, req, token);
+      res.json({
+        token,
+        user: {
+          uid: adminUser.uid,
+          displayName: adminUser.displayName,
+          email: adminUser.email,
+          photoURL: null,
+          provider: 'manual',
+          isAdmin: true,
+        },
+      });
       return;
     }
 
@@ -1110,6 +817,7 @@ async function startServer() {
         email: found.email,
         photoURL: null,
         provider: 'manual',
+        isAdmin: isServerAdminEmail(found.email),
       },
     });
   });
@@ -1130,13 +838,15 @@ async function startServer() {
     const stored = verified.provider === 'manual'
       ? usersDb.find((u) => u.uid === verified.uid)
       : undefined;
+    const effectiveEmail = stored?.email || verified.email;
     res.json({
       user: {
         uid: verified.uid,
         displayName: stored?.displayName || verified.name || verified.email,
-        email: stored?.email || verified.email,
+        email: effectiveEmail,
         photoURL: null,
         provider: verified.provider,
+        isAdmin: isServerAdminEmail(effectiveEmail),
       },
     });
   });
@@ -1276,6 +986,13 @@ async function startServer() {
           return;
         }
 
+        const apkStat = await fs.promises.stat(apkFile.path).catch(() => null);
+        if (!apkStat || apkStat.size <= 0) {
+          fs.promises.unlink(apkFile.path).catch(() => {});
+          res.status(400).json({ error: 'ملف APK المرفوع فارغ أو لم يُحفظ على مساحة التخزين' });
+          return;
+        }
+
         let apkBuffer: Buffer = await fs.promises.readFile(apkFile.path);
         let inspection = await inspectApkBuffer(apkBuffer);
         if (!inspection.valid) {
@@ -1284,7 +1001,7 @@ async function startServer() {
           return;
         }
 
-        let finalSizeBytes = apkFile.size;
+        let finalSizeBytes = apkStat.size;
         if (!inspection.isSignedApk && body.autoSignUnsigned === 'true') {
           try {
             const signed = await signUnsignedApkBuffer(apkBuffer);
@@ -1299,13 +1016,28 @@ async function startServer() {
           }
         }
 
+        const parsePortableImageRef = (raw: unknown): string | null => {
+          if (typeof raw !== 'string') return null;
+          const trimmed = raw.trim();
+          if (!trimmed || trimmed.length > 140_000) return null;
+          if (/^data:image\/(?:png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+            return trimmed;
+          }
+          if (/^(?:\.?\/(?:uploads|media)\/[a-zA-Z0-9._/-]+|https:\/\/[^\s@]{1,480})$/.test(trimmed)) {
+            return trimmed;
+          }
+          return null;
+        };
+
         const iconFile = files?.icon?.[0];
-        let iconUrl = './media/store/brand_nabd.svg';
+        let iconUrl = parsePortableImageRef(body.portableIconUrl) || './media/store/brand_nabd.svg';
 
         if (iconFile) {
           mirrorUploadToPublic(iconFile.path, 'icons', iconFile.filename);
-          iconUrl = `./uploads/icons/${iconFile.filename}`;
-        } else {
+          if (!parsePortableImageRef(body.portableIconUrl)) {
+            iconUrl = `./uploads/icons/${iconFile.filename}`;
+          }
+        } else if (!parsePortableImageRef(body.portableIconUrl)) {
           const extractedIcon = await extractBestIconFromApkBuffer(apkBuffer);
           if (extractedIcon) {
             iconUrl = extractedIcon;
@@ -1316,10 +1048,42 @@ async function startServer() {
         for (const f of screenshotFiles) {
           mirrorUploadToPublic(f.path, 'screenshots', f.filename);
         }
-        const screenshots = screenshotFiles.map((f) => `./uploads/screenshots/${f.filename}`);
+        let portableShots: string[] = [];
+        if (typeof body.portableScreenshots === 'string' && body.portableScreenshots.trim()) {
+          try {
+            const parsedShots = JSON.parse(body.portableScreenshots);
+            if (Array.isArray(parsedShots)) {
+              portableShots = parsedShots
+                .map((s) => parsePortableImageRef(s))
+                .filter((s): s is string => Boolean(s))
+                .slice(0, 8);
+            }
+          } catch {
+            portableShots = [];
+          }
+        }
+        const screenshots =
+          portableShots.length > 0
+            ? portableShots
+            : screenshotFiles.map((f) => `./uploads/screenshots/${f.filename}`);
 
         const sizeMB = Number(body.sizeMB) || Number((finalSizeBytes / (1024 * 1024)).toFixed(2)) || 0.1;
+        const normalizedSizeMB = Math.max(sizeMB, 0.01);
         const now = new Date().toISOString();
+        const versionName = (body.versionName || '').trim() || '1.0.0';
+        const versionCode = (body.versionCode || '').trim() || '1';
+        const whatsNew = (body.whatsNew || '').trim() || `الإصدار الأولي على منصة ${STORE_NAME}.`;
+        const initialVersionRecord: AppVersionRecord = {
+          id: `ver-${crypto.randomBytes(4).toString('hex')}`,
+          versionName,
+          versionCode,
+          sizeMB: normalizedSizeMB,
+          apkFilename: apkFile.filename,
+          apkSha256: inspection.sha256,
+          whatsNew,
+          releasedAt: now,
+        };
+
         const newApp: StoreApp = {
           id: `app-${crypto.randomBytes(5).toString('hex')}`,
           name,
@@ -1327,23 +1091,24 @@ async function startServer() {
           category,
           shortDescription,
           fullDescription,
-          whatsNew: (body.whatsNew || '').trim() || 'الإصدار الأولي على منصة Play55.',
+          whatsNew,
           packageName: (body.packageName || '').trim() || `com.app.${safeSlug(name).toLowerCase()}`,
-          versionName: (body.versionName || '').trim() || '1.0.0',
-          versionCode: (body.versionCode || '').trim() || '1',
+          versionName,
+          versionCode,
           minAndroid: (body.minAndroid || '').trim() || 'Android 8.0+',
           ageRating: (body.ageRating || '').trim() || '+3',
-          sizeMB: Math.max(sizeMB, 0.01),
+          sizeMB: normalizedSizeMB,
           iconUrl,
           screenshots,
           apkFilename: apkFile.filename,
           hasCustomApk: true,
+          hostedOnStore: true,
+          versionHistory: [initialVersionRecord],
           isBinaryManifest: inspection.isBinaryManifest,
           isSignedApk: inspection.isSignedApk,
           signatureScheme: inspection.signatureScheme,
           signerCertSha256: inspection.signerCertSha256,
           apkSha256: inspection.sha256,
-          externalApkUrl: sanitizeHttpsApkUrl(body.externalApkUrl),
           permissionsCount: Number(body.permissionsCount) || 0,
           downloads: 1,
           averageRating: 0,
@@ -1384,7 +1149,7 @@ async function startServer() {
         res.status(404).json({ error: 'التطبيق غير موجود' });
         return;
       }
-      if (!target.ownerUid || target.ownerUid !== developerUser.uid) {
+      if ((!target.ownerUid || target.ownerUid !== developerUser.uid) && !isServerAdminEmail(developerUser.email)) {
         res.status(403).json({ error: 'لا تملك صلاحية تحديث هذا التطبيق' });
         return;
       }
@@ -1473,9 +1238,26 @@ async function startServer() {
           }
         }
 
+        const parsePortableUpdateImage = (raw: unknown): string | null => {
+          if (typeof raw !== 'string') return null;
+          const trimmed = raw.trim();
+          if (!trimmed || trimmed.length > 140_000) return null;
+          if (/^data:image\/(?:png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+            return trimmed;
+          }
+          if (/^(?:\.?\/(?:uploads|media)\/[a-zA-Z0-9._/-]+|https:\/\/[^\s@]{1,480})$/.test(trimmed)) {
+            return trimmed;
+          }
+          return null;
+        };
+
         const iconFile = files?.icon?.[0];
+        const portableIcon = parsePortableUpdateImage(body.portableIconUrl);
         let nextIconUrl = target.iconUrl;
-        if (iconFile) {
+        if (portableIcon) {
+          if (iconFile) mirrorUploadToPublic(iconFile.path, 'icons', iconFile.filename);
+          nextIconUrl = portableIcon;
+        } else if (iconFile) {
           mirrorUploadToPublic(iconFile.path, 'icons', iconFile.filename);
           nextIconUrl = `./uploads/icons/${iconFile.filename}`;
         } else if (apkFile) {
@@ -1492,27 +1274,71 @@ async function startServer() {
         for (const f of screenshotFiles) {
           mirrorUploadToPublic(f.path, 'screenshots', f.filename);
         }
-        const nextScreenshots =
-          screenshotFiles.length > 0
-            ? screenshotFiles.map((f) => `./uploads/screenshots/${f.filename}`)
-            : target.screenshots;
+        let nextScreenshots = target.screenshots;
+        if (typeof body.portableScreenshots === 'string' && body.portableScreenshots.trim()) {
+          try {
+            const parsedShots = JSON.parse(body.portableScreenshots);
+            if (Array.isArray(parsedShots)) {
+              nextScreenshots = parsedShots
+                .map((s) => parsePortableUpdateImage(s))
+                .filter((s): s is string => Boolean(s))
+                .slice(0, 8);
+            }
+          } catch {
+            // Fall through to uploaded screenshot files
+          }
+        } else if (screenshotFiles.length > 0) {
+          nextScreenshots = screenshotFiles.map((f) => `./uploads/screenshots/${f.filename}`);
+        }
 
-        const nextExternalUrl =
-          typeof body.externalApkUrl === 'string'
-            ? body.externalApkUrl.trim() === ''
-              ? undefined
-              : sanitizeHttpsApkUrl(body.externalApkUrl) ?? target.externalApkUrl
-            : target.externalApkUrl;
+        const nextVersionName = (body.versionName || '').trim() || target.versionName;
+        const nextVersionCode = (body.versionCode || '').trim() || target.versionCode;
+        const nextWhatsNew = (body.whatsNew || '').trim() || target.whatsNew;
+        const now = new Date().toISOString();
+        const versionChanged =
+          Boolean(apkFile) ||
+          nextVersionName !== target.versionName ||
+          nextVersionCode !== target.versionCode;
+
+        const existingHistory: AppVersionRecord[] = Array.isArray(target.versionHistory)
+          ? [...target.versionHistory]
+          : target.apkFilename
+          ? [
+              {
+                id: `ver-${crypto.randomBytes(4).toString('hex')}`,
+                versionName: target.versionName,
+                versionCode: target.versionCode,
+                sizeMB: target.sizeMB,
+                apkFilename: target.apkFilename,
+                apkSha256: target.apkSha256,
+                whatsNew: target.whatsNew,
+                releasedAt: target.updatedAt || target.createdAt,
+              },
+            ]
+          : [];
+
+        if (versionChanged) {
+          existingHistory.unshift({
+            id: `ver-${crypto.randomBytes(4).toString('hex')}`,
+            versionName: nextVersionName,
+            versionCode: nextVersionCode,
+            sizeMB: Math.max(nextSizeMB, 0.01),
+            apkFilename: nextApkFilename,
+            apkSha256: nextSha256,
+            whatsNew: nextWhatsNew,
+            releasedAt: now,
+          });
+        }
 
         target.name = name;
         target.developer = developer;
         target.category = category;
         target.shortDescription = shortDescription;
         target.fullDescription = fullDescription;
-        target.whatsNew = (body.whatsNew || '').trim() || target.whatsNew;
+        target.whatsNew = nextWhatsNew;
         target.packageName = (body.packageName || '').trim() || target.packageName;
-        target.versionName = (body.versionName || '').trim() || target.versionName;
-        target.versionCode = (body.versionCode || '').trim() || target.versionCode;
+        target.versionName = nextVersionName;
+        target.versionCode = nextVersionCode;
         target.minAndroid = (body.minAndroid || '').trim() || target.minAndroid;
         target.ageRating = (body.ageRating || '').trim() || target.ageRating;
         target.sizeMB = Math.max(nextSizeMB, 0.01);
@@ -1520,16 +1346,18 @@ async function startServer() {
         target.screenshots = nextScreenshots;
         target.apkFilename = nextApkFilename;
         target.hasCustomApk = target.hasCustomApk || Boolean(apkFile);
+        target.hostedOnStore = true;
+        target.versionHistory = existingHistory.slice(0, 25);
         target.isBinaryManifest = nextBinaryManifest;
         target.isSignedApk = nextSignedApk;
         target.signatureScheme = nextSignatureScheme;
         target.signerCertSha256 = nextSignerCertSha256;
         target.apkSha256 = nextSha256;
-        target.externalApkUrl = nextExternalUrl;
+        delete target.externalApkUrl;
         target.permissionsCount = nextPermissionsCount;
         target.serverSynced = true;
         target.shortCode = target.shortCode || generateShortCodeForAppId(target.id);
-        target.updatedAt = new Date().toISOString();
+        target.updatedAt = now;
 
         upsertServerShortLink(db, target);
         await saveStore(db);
@@ -1560,28 +1388,48 @@ async function startServer() {
       res.status(404).json({ error: 'التطبيق غير موجود' });
       return;
     }
-    if (found.hasCustomApk && found.apkFilename) {
-      const resolvedApk = path.resolve(APKS_DIR, path.basename(found.apkFilename));
-      const baseResolved = path.resolve(APKS_DIR) + path.sep;
-      if (resolvedApk.startsWith(baseResolved) && fs.existsSync(resolvedApk)) {
-        const buf = await fs.promises.readFile(resolvedApk);
-        const inspection = await inspectApkBuffer(buf);
-        res.json({
-          valid: inspection.valid,
-          isBinaryManifest: inspection.isBinaryManifest,
-          isSignedApk: inspection.isSignedApk,
-          signatureScheme: inspection.signatureScheme || null,
-          signerCertSha256: inspection.signerCertSha256 || null,
-          sha256: inspection.sha256,
-          externalApkUrl: found.externalApkUrl || null,
-          sizeBytes: buf.byteLength,
-          packageName: found.packageName,
-          versionName: found.versionName,
-          hasCustomApk: true,
+    const storeDownloadUrl = `/apps/${encodeURIComponent(found.id)}/download.apk`;
+    if (found.hasCustomApk) {
+      if (!found.apkFilename) {
+        res.status(404).json({
+          valid: false,
+          hostedOnStore: false,
+          hostedFilePresent: false,
+          error: 'ملف APK غير موجود على مساحة تخزين المتجر.',
         });
         return;
       }
+      const resolvedApk = path.resolve(APKS_DIR, path.basename(found.apkFilename));
+      const baseResolved = path.resolve(APKS_DIR) + path.sep;
+      if (!resolvedApk.startsWith(baseResolved) || !fs.existsSync(resolvedApk)) {
+        res.status(404).json({
+          valid: false,
+          hostedOnStore: false,
+          hostedFilePresent: false,
+          error: 'تعذر العثور على حزمة APK على مساحة تخزين المتجر.',
+        });
+        return;
+      }
+      const buf = await fs.promises.readFile(resolvedApk);
+      const inspection = await inspectApkBuffer(buf);
+      res.json({
+        valid: inspection.valid,
+        isBinaryManifest: inspection.isBinaryManifest,
+        isSignedApk: inspection.isSignedApk,
+        signatureScheme: inspection.signatureScheme || null,
+        signerCertSha256: inspection.signerCertSha256 || null,
+        sha256: inspection.sha256,
+        sizeBytes: buf.byteLength,
+        packageName: found.packageName,
+        versionName: found.versionName,
+        hasCustomApk: true,
+        hostedOnStore: true,
+        hostedFilePresent: true,
+        downloadUrl: storeDownloadUrl,
+      });
+      return;
     }
+
     res.json({
       valid: true,
       isBinaryManifest: Boolean(found.isBinaryManifest),
@@ -1589,61 +1437,90 @@ async function startServer() {
       signatureScheme: found.signatureScheme || null,
       signerCertSha256: found.signerCertSha256 || null,
       sha256: found.apkSha256 || null,
-      externalApkUrl: found.externalApkUrl || null,
       sizeBytes: Math.round(found.sizeMB * 1024 * 1024),
       packageName: found.packageName,
       versionName: found.versionName,
       hasCustomApk: false,
+      hostedOnStore: true,
+      hostedFilePresent: false,
+      downloadUrl: storeDownloadUrl,
     });
   });
 
-  // Direct APK package stream with HTTP Byte-Range support for Android Download Manager
-  app.get('/api/apps/:id/install-apk', async (req, res) => {
-    const found = db.apps.find((a) => a.id === req.params.id);
-    if (!found) {
-      res.status(404).json({ error: 'التطبيق غير موجود' });
-      return;
-    }
-
+  async function streamStoreApk(
+    req: express.Request,
+    res: express.Response,
+    found: StoreApp
+  ): Promise<void> {
     const downloadFilename = `${safeSlug(found.packageName)}-v${safeSlug(found.versionName)}.apk`;
     const dispositionMode = req.query.mode === 'open' ? 'inline' : 'attachment';
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
     res.setHeader('Content-Disposition', `${dispositionMode}; filename="${downloadFilename}"`);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
     if (found.apkSha256) {
       res.setHeader('ETag', `"${found.apkSha256}"`);
     }
 
-    if (found.hasCustomApk && found.apkFilename) {
-      const resolvedApk = path.resolve(APKS_DIR, path.basename(found.apkFilename));
-      const baseResolved = path.resolve(APKS_DIR) + path.sep;
-      if (resolvedApk.startsWith(baseResolved) && fs.existsSync(resolvedApk)) {
-        const stat = await fs.promises.stat(resolvedApk);
-        const totalSize = stat.size;
-        const rangeHeader = req.headers.range;
-        if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
-          const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
-          const start = startStr ? Number(startStr) : 0;
-          const end = endStr ? Math.min(Number(endStr), totalSize - 1) : totalSize - 1;
-          if (start >= 0 && start <= end && end < totalSize) {
-            res.status(206);
-            res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
-            res.setHeader('Content-Length', String(end - start + 1));
-            fs.createReadStream(resolvedApk, { start, end }).pipe(res);
-            return;
-          }
-        }
-        res.setHeader('Content-Length', String(totalSize));
-        fs.createReadStream(resolvedApk).pipe(res);
+    if (found.hasCustomApk) {
+      if (!found.apkFilename) {
+        res.status(404).json({ error: 'ملف APK غير متوفر حالياً على خوادم المتجر' });
         return;
       }
+      const resolvedApk = path.resolve(APKS_DIR, path.basename(found.apkFilename));
+      const baseResolved = path.resolve(APKS_DIR) + path.sep;
+      if (!resolvedApk.startsWith(baseResolved) || !fs.existsSync(resolvedApk)) {
+        res.status(404).json({ error: 'تعذر العثور على ملف APK المستضاف على خوادم المتجر' });
+        return;
+      }
+      const stat = await fs.promises.stat(resolvedApk);
+      const totalSize = stat.size;
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+        const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
+        const start = startStr ? Number(startStr) : 0;
+        const end = endStr ? Math.min(Number(endStr), totalSize - 1) : totalSize - 1;
+        if (start >= 0 && start <= end && end < totalSize) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          fs.createReadStream(resolvedApk, { start, end }).pipe(res);
+          return;
+        }
+      }
+      res.setHeader('Content-Length', String(totalSize));
+      fs.createReadStream(resolvedApk).pipe(res);
+      return;
     }
 
     const buf = await buildDynamicApkBuffer(found);
     res.setHeader('Content-Length', String(buf.length));
     res.send(buf);
+  }
+
+  // Direct store-hosted APK download endpoints (HTTP Byte-Range supported, no external redirect)
+  app.get(['/api/apps/:id/install-apk', '/apps/:id/download.apk'], async (req, res) => {
+    const found = db.apps.find((a) => a.id === req.params.id);
+    if (!found) {
+      res.status(404).json({ error: 'التطبيق غير موجود' });
+      return;
+    }
+    await streamStoreApk(req, res, found);
+  });
+
+  app.get('/s/:code/download.apk', async (req, res) => {
+    const code = String(req.params.code || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,32}$/.test(code)) {
+      res.status(400).json({ error: 'الرابط القصير غير صالح' });
+      return;
+    }
+    const { app: found } = resolveShortLinkEntry(code);
+    if (!found) {
+      res.status(404).json({ error: 'التطبيق غير موجود' });
+      return;
+    }
+    await streamStoreApk(req, res, found);
   });
 
   // Submit a rating and review
@@ -1655,28 +1532,22 @@ async function startServer() {
     }
 
     const body = req.body as { authorName?: string; rating?: number; comment?: string };
-    const authorName = String(body.authorName || '').trim();
-    const comment = String(body.comment || '').trim();
     const rating = Number(body.rating);
 
-    if (!authorName || authorName.length < 2) {
-      res.status(400).json({ error: 'يرجى كتابة الاسم الكامل' });
-      return;
-    }
     if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
       res.status(400).json({ error: 'يرجى اختيار تقييم من 1 إلى 5 نجوم' });
       return;
     }
-    if (!comment || comment.length < 4) {
-      res.status(400).json({ error: 'يرجى كتابة تعليق واضح حول تجربتك مع التطبيق' });
-      return;
-    }
+
+    const roundedRating = Math.min(5, Math.max(1, Math.round(rating)));
+    const authorName = String(body.authorName || '').trim() || 'مستخدم المتجر';
+    const comment = String(body.comment || '').trim() || `تقييم ${roundedRating} من 5 نجوم`;
 
     const newReview: ReviewItem = {
       id: `rev-${crypto.randomBytes(5).toString('hex')}`,
       appId: found.id,
       authorName: authorName.slice(0, 60),
-      rating: Math.round(rating),
+      rating: roundedRating,
       comment: comment.slice(0, 1200),
       createdAt: new Date().toISOString(),
       helpfulCount: 0,
@@ -1688,6 +1559,7 @@ async function startServer() {
     found.averageRating = stats.averageRating;
     found.reviewCount = stats.reviewCount;
     found.ratingDistribution = stats.ratingDistribution;
+    found.updatedAt = new Date().toISOString();
 
     await saveStore(db);
     res.status(201).json({ review: newReview, app: found });
@@ -1705,7 +1577,7 @@ async function startServer() {
     res.json({ helpfulCount: review.helpfulCount });
   });
 
-  // Delete an uploaded app (owner only)
+  // Delete an uploaded app (owner or store admin)
   app.delete('/api/apps/:id', async (req, res) => {
     const developerUser = await verifyDeveloperRequest(req);
     if (!developerUser) {
@@ -1720,7 +1592,7 @@ async function startServer() {
     }
 
     const target = db.apps[idx];
-    if (!target.ownerUid || target.ownerUid !== developerUser.uid) {
+    if ((!target.ownerUid || target.ownerUid !== developerUser.uid) && !isServerAdminEmail(developerUser.email)) {
       res.status(403).json({ error: 'لا تملك صلاحية حذف هذا التطبيق' });
       return;
     }
@@ -1867,7 +1739,7 @@ async function startServer() {
     );
 
     for (const raw of candidates) {
-      const ref = raw.trim().replace(/^\/Play55(?=\/)/i, '');
+      const ref = raw.trim().replace(/^\/(?:Play55|Omran-?play-?store)(?=\/)/i, '');
       const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,([A-Za-z0-9+/=]+)$/i.exec(ref);
       if (dataMatch) {
         const mime = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
@@ -2000,20 +1872,25 @@ async function startServer() {
         : typeof req.query.s === 'string'
         ? req.query.s
         : '';
-    const appParam = typeof req.query.app === 'string' ? req.query.app : '';
+    const appParam =
+      typeof req.params?.id === 'string'
+        ? req.params.id
+        : typeof req.query.app === 'string'
+        ? req.query.app
+        : '';
 
     if (codeParam && /^[a-zA-Z0-9_-]{4,32}$/.test(codeParam)) {
       const { shortLink, app: foundApp } = resolveShortLinkEntry(codeParam);
       if (shortLink || foundApp) {
-        const appName = shortLink?.appName || foundApp?.name || 'تطبيق Play55';
+        const appName = shortLink?.appName || foundApp?.name || `تطبيق ${STORE_NAME}`;
         const ver = shortLink?.versionName || foundApp?.versionName || '1.0.0';
-        const dev = shortLink?.developer || foundApp?.developer || 'Play55';
+        const dev = shortLink?.developer || foundApp?.developer || STORE_NAME;
         const desc =
           shortLink?.shortDescription ||
           foundApp?.shortDescription ||
-          `تثبيت تطبيق ${appName} مباشرة بصيغة APK عبر متجر Play55.`;
+          `تثبيت تطبيق ${appName} مباشرة بصيغة APK عبر متجر ${STORE_NAME}.`;
         return {
-          title: `${appName} (v${ver}) — Play55`,
+          title: `${appName} (v${ver}) — ${STORE_NAME}`,
           description: `${desc} · المطور: ${dev}`,
           imagePath: `/s/${encodeURIComponent(codeParam)}/image`,
           pageUrl: req.originalUrl || `/s/${encodeURIComponent(codeParam)}`,
@@ -2022,8 +1899,8 @@ async function startServer() {
       }
       if (req.params?.code) {
         return {
-          title: 'Play55 | متجر تطبيقات بلس',
-          description: 'تثبيت تطبيق أندرويد مباشرة عبر الرابط القصير في Play55.',
+          title: STORE_NAME,
+          description: `تثبيت تطبيق أندرويد مباشرة عبر الرابط القصير في ${STORE_NAME}.`,
           imagePath: '/media/store/app_icon_atlas_1795812501468.jpg',
           pageUrl: req.originalUrl || `/s/${encodeURIComponent(codeParam)}`,
           injectBaseHref: true,
@@ -2035,10 +1912,20 @@ async function startServer() {
       const foundApp = db.apps.find((a) => a.id === appParam);
       if (foundApp) {
         return {
-          title: `${foundApp.name} (v${foundApp.versionName}) — Play55`,
-          description: `${foundApp.shortDescription} · المطور: ${foundApp.developer}`,
+          title: `${foundApp.name} (v${foundApp.versionName}) — ${STORE_NAME}`,
+          description: `${foundApp.shortDescription} · المطور: ${foundApp.developer} · ${foundApp.sizeMB.toFixed(1)} MB`,
           imagePath: `/api/apps/${encodeURIComponent(foundApp.id)}/share-image`,
-          pageUrl: req.originalUrl || `/?app=${encodeURIComponent(foundApp.id)}`,
+          pageUrl: req.originalUrl || `/apps/${encodeURIComponent(foundApp.id)}`,
+          injectBaseHref: Boolean(req.params?.id),
+        };
+      }
+      if (req.params?.id) {
+        return {
+          title: STORE_NAME,
+          description: `صفحة التطبيق المباشرة على منصة ${STORE_NAME}.`,
+          imagePath: '/media/store/app_icon_atlas_1795812501468.jpg',
+          pageUrl: req.originalUrl || `/apps/${encodeURIComponent(appParam)}`,
+          injectBaseHref: true,
         };
       }
     }
@@ -2046,7 +1933,7 @@ async function startServer() {
     return null;
   }
 
-  // Mount Vite dev middleware or production dist with dynamic OG meta injection for /s/:code & ?s=/?app=
+  // Mount Vite dev middleware or production dist with dynamic OG meta & <base href="/" /> injection
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2054,7 +1941,7 @@ async function startServer() {
       appType: 'spa',
     });
 
-    app.get(['/s/:code', '/'], async (req, res, next) => {
+    app.get(['/apps/:id', '/app/:id', '/s/:code', '/'], async (req, res, next) => {
       const meta = resolveMetaForRequest(req);
       if (!meta) {
         next();
@@ -2074,7 +1961,7 @@ async function startServer() {
   } else {
     const distDir = path.join(ROOT_DIR, 'dist');
     app.use(express.static(distDir));
-    app.get(['/s/:code', '*'], async (req, res) => {
+    app.get(['/apps/:id', '/app/:id', '/s/:code', '*'], async (req, res) => {
       const distIndex = path.join(distDir, 'index.html');
       const meta = resolveMetaForRequest(req);
       if (!meta) {
@@ -2091,9 +1978,31 @@ async function startServer() {
     });
   }
 
+  // Always return JSON for upload/multer or unexpected route errors so the client never receives HTML 500
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (err instanceof multer.MulterError) {
+        const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+        const message =
+          err.code === 'LIMIT_FILE_SIZE'
+            ? 'حجم الملف يتجاوز الحد الأقصى المسموح به (150 MB)'
+            : 'خطأ في معالجة الملفات المرفوعة، يرجى المحاولة مجدداً';
+        res.status(status).json({ error: message });
+        return;
+      }
+      console.error('Unhandled server error:', err);
+      res.status(500).json({ error: 'حدث خطأ غير متوقع في الخادم' });
+    }
+  );
+
   const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AppStorePlus server listening on http://0.0.0.0:${PORT}`);
+    console.log(`${STORE_NAME} server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

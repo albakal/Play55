@@ -26,6 +26,12 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'mahmoudomran324@gmail.com';
+    }
+
     function isValidDeveloperProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoUrl', 'createdAt', 'updatedAt'])
@@ -89,6 +95,9 @@ service cloud.firestore {
         && data.iconUrl is string && data.iconUrl.size() <= 120000
         && data.screenshots is list && data.screenshots.size() <= 4
         && (data.screenshots.size() == 0 || (data.screenshots[0] is string && data.screenshots[0].size() <= 120000))
+        && (data.screenshots.size() < 2 || (data.screenshots[1] is string && data.screenshots[1].size() <= 120000))
+        && (data.screenshots.size() < 3 || (data.screenshots[2] is string && data.screenshots[2].size() <= 120000))
+        && (data.screenshots.size() < 4 || (data.screenshots[3] is string && data.screenshots[3].size() <= 120000))
         && data.apkFilename is string && data.apkFilename.size() <= 200
         && data.hasCustomApk is bool
         && (!('isBinaryManifest' in data) || data.isBinaryManifest is bool)
@@ -115,13 +124,35 @@ service cloud.firestore {
         && isValidId(data.authorUid)
         && data.authorName is string && data.authorName.size() >= 2 && data.authorName.size() <= 60
         && data.rating is int && data.rating >= 1 && data.rating <= 5
-        && data.comment is string && data.comment.size() >= 4 && data.comment.size() <= 1200
+        && data.comment is string && data.comment.size() >= 2 && data.comment.size() <= 1200
         && data.helpfulCount is int && data.helpfulCount >= 0
         && data.createdAt is timestamp;
     }
 
     function isValidShortCode(code) {
       return code is string && code.size() >= 4 && code.size() <= 32 && code.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidAppVersion(data) {
+      return data.keys().hasAll([
+          'id', 'appId', 'ownerUid', 'versionName', 'versionCode',
+          'sizeMB', 'apkFilename', 'whatsNew', 'releasedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'appId', 'ownerUid', 'versionName', 'versionCode',
+          'sizeMB', 'apkFilename', 'apkSha256', 'whatsNew', 'releasedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.appId)
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.versionName is string && data.versionName.size() >= 1 && data.versionName.size() <= 64
+        && data.versionCode is string && data.versionCode.size() >= 1 && data.versionCode.size() <= 32
+        && data.sizeMB is number && data.sizeMB > 0
+        && data.apkFilename is string && data.apkFilename.size() <= 200
+        && (!('apkSha256' in data) || (data.apkSha256 is string && data.apkSha256.size() <= 128))
+        && data.whatsNew is string && data.whatsNew.size() <= 1000
+        && data.releasedAt is timestamp;
     }
 
     function isValidShortLink(data) {
@@ -148,7 +179,7 @@ service cloud.firestore {
     }
 
     match /developers/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId);
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if false;
 
       allow create: if isValidId(userId)
@@ -166,7 +197,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt']);
 
-      allow delete: if isValidId(userId) && isOwner(userId);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
     match /apps/{appId} {
@@ -188,17 +219,28 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && isOwner(existing().ownerUid)
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'developer', 'category', 'shortDescription', 'fullDescription',
-          'whatsNew', 'packageName', 'versionName', 'versionCode', 'minAndroid',
-          'ageRating', 'sizeMB', 'iconUrl', 'screenshots', 'apkFilename',
-          'hasCustomApk', 'isBinaryManifest', 'isSignedApk', 'signatureScheme',
-          'signerCertSha256', 'apkSha256', 'externalApkUrl', 'permissionsCount',
-          'updatedAt'
-        ]);
+        && (
+          (
+            (isOwner(existing().ownerUid) || isAdmin())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'developer', 'category', 'shortDescription', 'fullDescription',
+              'whatsNew', 'packageName', 'versionName', 'versionCode', 'minAndroid',
+              'ageRating', 'sizeMB', 'iconUrl', 'screenshots', 'apkFilename',
+              'hasCustomApk', 'isBinaryManifest', 'isSignedApk', 'signatureScheme',
+              'signerCertSha256', 'apkSha256', 'externalApkUrl', 'permissionsCount',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            incoming().reviewCount == existing().reviewCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'averageRating', 'reviewCount', 'ratingDistribution', 'updatedAt'
+            ])
+          )
+        );
 
-      allow delete: if isValidId(appId) && isOwner(existing().ownerUid);
+      allow delete: if isValidId(appId) && (isOwner(existing().ownerUid) || isAdmin());
 
       match /reviews/{reviewId} {
         allow get: if isValidId(appId) && isValidId(reviewId);
@@ -214,13 +256,39 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && exists(/databases/$(database)/documents/apps/$(appId));
 
-        allow delete: if isValidId(appId) && isValidId(reviewId) && isOwner(existing().authorUid);
+        allow delete: if isValidId(appId) && isValidId(reviewId) && (isOwner(existing().authorUid) || isAdmin());
+      }
+
+      match /versions/{versionId} {
+        allow get: if isValidId(appId) && isValidId(versionId);
+        allow list: if isValidId(appId);
+
+        allow create: if isValidId(appId)
+          && isValidId(versionId)
+          && isSignedIn()
+          && isValidAppVersion(incoming())
+          && incoming().id == versionId
+          && incoming().appId == appId
+          && incoming().releasedAt == request.time
+          && exists(/databases/$(database)/documents/apps/$(appId))
+          && (
+            get(/databases/$(database)/documents/apps/$(appId)).data.ownerUid == request.auth.uid
+            || isAdmin()
+          );
+
+        allow delete: if isValidId(appId)
+          && isValidId(versionId)
+          && isSignedIn()
+          && (
+            isOwner(existing().ownerUid)
+            || isAdmin()
+          );
       }
     }
 
     match /shortLinks/{code} {
       allow get: if isValidShortCode(code);
-      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
 
       allow create: if isValidShortCode(code)
         && isSignedIn()
@@ -239,13 +307,13 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && isOwner(existing().ownerUid)
+        && (isOwner(existing().ownerUid) || isAdmin())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'appName', 'developer', 'shortDescription', 'versionName',
           'iconUrl', 'previewImageUrl', 'updatedAt'
         ]);
 
-      allow delete: if isValidShortCode(code) && isOwner(existing().ownerUid);
+      allow delete: if isValidShortCode(code) && (isOwner(existing().ownerUid) || isAdmin());
     }
   }
 }

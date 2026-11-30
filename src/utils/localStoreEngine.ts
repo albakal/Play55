@@ -2,11 +2,13 @@ import JSZip from 'jszip';
 import type {
   AppCategory,
   AppDetailResponse,
+  AppVersionRecord,
   DeveloperSessionUser,
   ReviewItem,
   StoreApp,
 } from '../types.ts';
-import { FALLBACK_APPS, FALLBACK_REVIEWS } from '../catalog/fallbackStore.ts';
+import { DEFAULT_APP_ICON, FALLBACK_APPS, FALLBACK_REVIEWS } from '../catalog/fallbackStore.ts';
+import { isAdminEmail, LEGACY_DEMO_APP_IDS, STORE_NAME } from '../config/storeConfig.ts';
 
 const DB_NAME = 'app_store_plus_db';
 const DB_VERSION = 2;
@@ -31,7 +33,10 @@ interface LocalSessionRecord {
 
 interface AppStatsPatch {
   appId: string;
-  downloads: number;
+  downloads?: number;
+  averageRating?: number;
+  reviewCount?: number;
+  ratingDistribution?: StoreApp['ratingDistribution'];
 }
 
 interface ReviewHelpfulPatch {
@@ -355,6 +360,7 @@ export async function localRegisterDeveloper(params: {
       email: newUser.email,
       photoURL: null,
       provider: 'manual',
+      isAdmin: isAdminEmail(newUser.email),
     },
   };
 }
@@ -389,6 +395,7 @@ export async function localLoginDeveloper(params: {
       email: found.email,
       photoURL: null,
       provider: 'manual',
+      isAdmin: isAdminEmail(found.email),
     },
   };
 }
@@ -402,19 +409,24 @@ async function buildMergedCatalog(): Promise<{ apps: StoreApp[]; reviewsByApp: R
     idbGetAll<ReviewHelpfulPatch>(db, 'reviewHelpful'),
   ]);
 
-  const statMap = new Map(statPatches.map((s) => [s.appId, s.downloads]));
+  const statMap = new Map(statPatches.map((s) => [s.appId, s]));
   const helpfulMap = new Map(helpfulPatches.map((h) => [h.reviewId, h.helpfulCount]));
 
   const mergedAppsMap = new Map<string, StoreApp>();
   for (const app of FALLBACK_APPS) {
-    mergedAppsMap.set(app.id, { ...app });
+    if (!LEGACY_DEMO_APP_IDS.has(app.id)) {
+      mergedAppsMap.set(app.id, { ...app });
+    }
   }
   for (const app of customApps) {
-    mergedAppsMap.set(app.id, { ...app });
+    if (!LEGACY_DEMO_APP_IDS.has(app.id)) {
+      mergedAppsMap.set(app.id, { ...app });
+    }
   }
 
   const reviewsByApp: Record<string, ReviewItem[]> = {};
   for (const [appId, baseList] of Object.entries(FALLBACK_REVIEWS)) {
+    if (LEGACY_DEMO_APP_IDS.has(appId)) continue;
     reviewsByApp[appId] = baseList.map((r) => ({
       ...r,
       helpfulCount: helpfulMap.get(r.id) ?? r.helpfulCount,
@@ -422,11 +434,14 @@ async function buildMergedCatalog(): Promise<{ apps: StoreApp[]; reviewsByApp: R
   }
 
   for (const rev of localReviews) {
+    if (LEGACY_DEMO_APP_IDS.has(rev.appId)) continue;
     if (!reviewsByApp[rev.appId]) reviewsByApp[rev.appId] = [];
-    reviewsByApp[rev.appId].unshift({
-      ...rev,
-      helpfulCount: helpfulMap.get(rev.id) ?? rev.helpfulCount,
-    });
+    if (!reviewsByApp[rev.appId].some((r) => r.id === rev.id)) {
+      reviewsByApp[rev.appId].unshift({
+        ...rev,
+        helpfulCount: helpfulMap.get(rev.id) ?? rev.helpfulCount,
+      });
+    }
   }
 
   const apps = Array.from(mergedAppsMap.values()).map((app) => {
@@ -435,8 +450,9 @@ async function buildMergedCatalog(): Promise<{ apps: StoreApp[]; reviewsByApp: R
     );
     reviewsByApp[app.id] = appReviews;
 
-    const downloads = statMap.get(app.id) ?? app.downloads;
-    if (appReviews.length > 0) {
+    const patch = statMap.get(app.id);
+    const downloads = patch?.downloads ?? app.downloads;
+    if (appReviews.length > 0 && appReviews.length >= (patch?.reviewCount ?? app.reviewCount)) {
       const stats = computeStats(appReviews);
       return {
         ...app,
@@ -444,6 +460,15 @@ async function buildMergedCatalog(): Promise<{ apps: StoreApp[]; reviewsByApp: R
         averageRating: stats.averageRating,
         reviewCount: stats.reviewCount,
         ratingDistribution: stats.ratingDistribution,
+      };
+    }
+    if (patch?.reviewCount && patch.reviewCount > (app.reviewCount || 0)) {
+      return {
+        ...app,
+        downloads,
+        averageRating: patch.averageRating ?? app.averageRating,
+        reviewCount: patch.reviewCount,
+        ratingDistribution: patch.ratingDistribution ?? app.ratingDistribution,
       };
     }
     return { ...app, downloads };
@@ -515,21 +540,6 @@ export async function localClearSession(): Promise<void> {
   }
 }
 
-function sanitizeHttpsApkUrlClient(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 500) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-      return undefined;
-    }
-    return parsed.toString();
-  } catch {
-    return undefined;
-  }
-}
-
 export async function localPublishApp(params: {
   apkFile: File;
   iconSource: Blob | null;
@@ -550,14 +560,13 @@ export async function localPublishApp(params: {
   isSignedApk?: boolean;
   signatureScheme?: string;
   apkSha256?: string;
-  externalApkUrl?: string;
   permissionsCount: number;
   owner: DeveloperSessionUser;
 }): Promise<StoreApp> {
   const db = await openLocalDb();
   const appId = randomId('app');
 
-  let iconUrl = './media/store/brand_nabd.svg';
+  let iconUrl = DEFAULT_APP_ICON;
   if (params.iconSource) {
     iconUrl = await compressLocalImageBlob(params.iconSource, 256, 95_000);
   }
@@ -569,6 +578,21 @@ export async function localPublishApp(params: {
   }
 
   const now = new Date().toISOString();
+  const versionName = params.versionName.trim() || '1.0.0';
+  const versionCode = params.versionCode.trim() || '1';
+  const whatsNew = params.whatsNew.trim() || `الإصدار الأولي على منصة ${STORE_NAME}.`;
+  const normalizedSize = Math.max(params.sizeMB, 0.01);
+  const initialVersion: AppVersionRecord = {
+    id: randomId('ver'),
+    versionName,
+    versionCode,
+    sizeMB: normalizedSize,
+    apkFilename: params.apkFile.name,
+    apkSha256: params.apkSha256,
+    whatsNew,
+    releasedAt: now,
+  };
+
   const newApp: StoreApp = {
     id: appId,
     name: params.name.trim(),
@@ -576,22 +600,23 @@ export async function localPublishApp(params: {
     category: params.category,
     shortDescription: params.shortDescription.trim(),
     fullDescription: params.fullDescription.trim() || params.shortDescription.trim(),
-    whatsNew: params.whatsNew.trim() || 'الإصدار الأولي على منصة Play55.',
+    whatsNew,
     packageName: params.packageName.trim() || 'com.app.android',
-    versionName: params.versionName.trim() || '1.0.0',
-    versionCode: params.versionCode.trim() || '1',
+    versionName,
+    versionCode,
     minAndroid: params.minAndroid.trim() || 'Android 8.0+',
     ageRating: params.ageRating.trim() || '+3',
-    sizeMB: Math.max(params.sizeMB, 0.01),
+    sizeMB: normalizedSize,
     iconUrl,
     screenshots: screenshotUrls,
     apkFilename: params.apkFile.name,
     hasCustomApk: true,
+    hostedOnStore: true,
+    versionHistory: [initialVersion],
     isBinaryManifest: params.isBinaryManifest,
     isSignedApk: params.isSignedApk,
     signatureScheme: params.signatureScheme,
     apkSha256: params.apkSha256,
-    externalApkUrl: sanitizeHttpsApkUrlClient(params.externalApkUrl),
     permissionsCount: params.permissionsCount,
     downloads: 1,
     averageRating: 0,
@@ -630,11 +655,14 @@ export async function localUpdateApp(params: {
   isSignedApk?: boolean;
   signatureScheme?: string;
   apkSha256?: string;
-  externalApkUrl?: string;
   permissionsCount?: number;
   owner: DeveloperSessionUser;
 }): Promise<StoreApp> {
-  if (params.existingApp.ownerUid && params.existingApp.ownerUid !== params.owner.uid) {
+  if (
+    params.existingApp.ownerUid &&
+    params.existingApp.ownerUid !== params.owner.uid &&
+    !isAdminEmail(params.owner.email)
+  ) {
     throw new Error('لا تملك صلاحية تحديث هذا التطبيق');
   }
   const db = await openLocalDb();
@@ -657,12 +685,48 @@ export async function localUpdateApp(params: {
     await idbPut(db, 'apkBlobs', { appId: params.existingApp.id, blob: params.apkFile });
   }
 
-  const nextExternalUrl =
-    typeof params.externalApkUrl === 'string'
-      ? params.externalApkUrl.trim() === ''
-        ? undefined
-        : sanitizeHttpsApkUrlClient(params.externalApkUrl) ?? params.existingApp.externalApkUrl
-      : params.existingApp.externalApkUrl;
+  const nextVersionName = params.versionName.trim() || params.existingApp.versionName;
+  const nextVersionCode = params.versionCode.trim() || params.existingApp.versionCode;
+  const nextWhatsNew = params.whatsNew.trim() || params.existingApp.whatsNew;
+  const nextSizeMB = Math.max(params.sizeMB ?? params.existingApp.sizeMB, 0.01);
+  const nextApkFilename = params.apkFile ? params.apkFile.name : params.existingApp.apkFilename;
+  const nextSha256 = params.apkSha256 ?? params.existingApp.apkSha256;
+  const now = new Date().toISOString();
+
+  const versionChanged =
+    Boolean(params.apkFile) ||
+    nextVersionName !== params.existingApp.versionName ||
+    nextVersionCode !== params.existingApp.versionCode;
+
+  const existingHistory: AppVersionRecord[] = Array.isArray(params.existingApp.versionHistory)
+    ? [...params.existingApp.versionHistory]
+    : params.existingApp.apkFilename
+    ? [
+        {
+          id: randomId('ver'),
+          versionName: params.existingApp.versionName,
+          versionCode: params.existingApp.versionCode,
+          sizeMB: params.existingApp.sizeMB,
+          apkFilename: params.existingApp.apkFilename,
+          apkSha256: params.existingApp.apkSha256,
+          whatsNew: params.existingApp.whatsNew,
+          releasedAt: params.existingApp.updatedAt || params.existingApp.createdAt,
+        },
+      ]
+    : [];
+
+  if (versionChanged) {
+    existingHistory.unshift({
+      id: randomId('ver'),
+      versionName: nextVersionName,
+      versionCode: nextVersionCode,
+      sizeMB: nextSizeMB,
+      apkFilename: nextApkFilename,
+      apkSha256: nextSha256,
+      whatsNew: nextWhatsNew,
+      releasedAt: now,
+    });
+  }
 
   const updatedApp: StoreApp = {
     ...params.existingApp,
@@ -671,24 +735,26 @@ export async function localUpdateApp(params: {
     category: params.category,
     shortDescription: params.shortDescription.trim() || params.existingApp.shortDescription,
     fullDescription: params.fullDescription.trim() || params.existingApp.fullDescription,
-    whatsNew: params.whatsNew.trim() || params.existingApp.whatsNew,
+    whatsNew: nextWhatsNew,
     packageName: params.packageName.trim() || params.existingApp.packageName,
-    versionName: params.versionName.trim() || params.existingApp.versionName,
-    versionCode: params.versionCode.trim() || params.existingApp.versionCode,
+    versionName: nextVersionName,
+    versionCode: nextVersionCode,
     minAndroid: params.minAndroid.trim() || params.existingApp.minAndroid,
     ageRating: params.ageRating.trim() || params.existingApp.ageRating,
-    sizeMB: Math.max(params.sizeMB ?? params.existingApp.sizeMB, 0.01),
+    sizeMB: nextSizeMB,
     iconUrl,
     screenshots: screenshotUrls,
-    apkFilename: params.apkFile ? params.apkFile.name : params.existingApp.apkFilename,
+    apkFilename: nextApkFilename,
     hasCustomApk: params.existingApp.hasCustomApk || Boolean(params.apkFile),
+    hostedOnStore: true,
+    versionHistory: existingHistory.slice(0, 25),
     isBinaryManifest: params.isBinaryManifest ?? params.existingApp.isBinaryManifest,
     isSignedApk: params.isSignedApk ?? params.existingApp.isSignedApk,
     signatureScheme: params.signatureScheme ?? params.existingApp.signatureScheme,
-    apkSha256: params.apkSha256 ?? params.existingApp.apkSha256,
-    externalApkUrl: nextExternalUrl,
+    apkSha256: nextSha256,
+    externalApkUrl: undefined,
     permissionsCount: params.permissionsCount ?? params.existingApp.permissionsCount,
-    updatedAt: new Date().toISOString(),
+    updatedAt: now,
   };
 
   await idbPut(db, 'apps', updatedApp);
@@ -701,21 +767,8 @@ export async function localVerifyApkBlob(app: StoreApp): Promise<{
   isSignedApk: boolean;
   signatureScheme?: string;
   sha256?: string;
-  externalApkUrl?: string;
   hasCustomApk: boolean;
 }> {
-  const safeExternalUrl = sanitizeHttpsApkUrlClient(app.externalApkUrl);
-  if (safeExternalUrl && !app.apkFilename) {
-    return {
-      valid: true,
-      isBinaryManifest: Boolean(app.isBinaryManifest),
-      isSignedApk: Boolean(app.isSignedApk),
-      signatureScheme: app.signatureScheme,
-      sha256: app.apkSha256,
-      externalApkUrl: safeExternalUrl,
-      hasCustomApk: app.hasCustomApk,
-    };
-  }
   const blob = await localBuildOrFetchApkBlob(app);
   try {
     const buf = await blob.arrayBuffer();
@@ -747,7 +800,6 @@ export async function localVerifyApkBlob(app: StoreApp): Promise<{
       isSignedApk: hasCert || Boolean(app.isSignedApk),
       signatureScheme: app.signatureScheme || (hasCert ? 'v1' : undefined),
       sha256,
-      externalApkUrl: safeExternalUrl,
       hasCustomApk: app.hasCustomApk,
     };
   } catch {
@@ -759,7 +811,11 @@ export async function localIncrementInstall(app: StoreApp): Promise<number> {
   const db = await openLocalDb();
   const currentPatch = await idbGet<AppStatsPatch>(db, 'appStats', app.id);
   const nextDownloads = (currentPatch?.downloads ?? app.downloads) + 1;
-  await idbPut(db, 'appStats', { appId: app.id, downloads: nextDownloads });
+  await idbPut(db, 'appStats', {
+    ...(currentPatch || {}),
+    appId: app.id,
+    downloads: nextDownloads,
+  });
   return nextDownloads;
 }
 
@@ -782,7 +838,7 @@ export async function localBuildOrFetchApkBlob(app: StoreApp): Promise<Blob> {
   zip.file('AndroidManifest.xml', manifestXml);
   zip.file(
     'META-INF/MANIFEST.MF',
-    `Manifest-Version: 1.0\r\nCreated-By: AppStorePlus\r\nPackage: ${app.packageName}\r\nVersion: ${app.versionName}\r\n`
+    `Manifest-Version: 1.0\r\nCreated-By: ${STORE_NAME}\r\nPackage: ${app.packageName}\r\nVersion: ${app.versionName}\r\n`
   );
   zip.file(
     'assets/app-info.json',
@@ -812,7 +868,7 @@ export async function buildSampleApkFileClient(): Promise<File> {
   zip.file('AndroidManifest.xml', xml);
 
   try {
-    const iconResp = await fetch(FALLBACK_APPS[0].iconUrl);
+    const iconResp = await fetch(DEFAULT_APP_ICON);
     if (iconResp.ok) {
       const iconBuf = await iconResp.arrayBuffer();
       zip.file('res/mipmap-xxxhdpi-v4/ic_launcher.png', iconBuf);
@@ -827,28 +883,106 @@ export async function buildSampleApkFileClient(): Promise<File> {
   });
 }
 
+export async function localGetAppReviews(appId: string): Promise<ReviewItem[]> {
+  try {
+    const db = await openLocalDb();
+    const all = await idbGetAll<ReviewItem>(db, 'reviews');
+    return all
+      .filter((r) => r.appId === appId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  } catch {
+    return [];
+  }
+}
+
+export async function localGetAppStatsOverlay(appId: string): Promise<AppStatsPatch | null> {
+  try {
+    const db = await openLocalDb();
+    const patch = await idbGet<AppStatsPatch>(db, 'appStats', appId);
+    return patch || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function localSubmitReview(params: {
   app: StoreApp;
   authorName: string;
   rating: number;
   comment: string;
+  existingReviews?: ReviewItem[];
 }): Promise<{ review: ReviewItem; app: StoreApp }> {
   const db = await openLocalDb();
+  const cleanRating = Math.min(5, Math.max(1, Math.round(params.rating)));
   const review: ReviewItem = {
     id: randomId('rev'),
     appId: params.app.id,
-    authorName: params.authorName.trim().slice(0, 60),
-    rating: Math.min(5, Math.max(1, Math.round(params.rating))),
-    comment: params.comment.trim().slice(0, 1200),
+    authorName: params.authorName.trim().slice(0, 60) || 'مستخدم المتجر',
+    rating: cleanRating,
+    comment: params.comment.trim().slice(0, 1200) || `تقييم ${cleanRating} من 5 نجوم`,
     createdAt: new Date().toISOString(),
     helpfulCount: 0,
   };
 
   await idbPut(db, 'reviews', review);
-  const detail = await localGetAppDetail(params.app.id);
+
+  // Merge newly stored IDB reviews with any existing remote/cloud reviews passed from UI
+  const idbAppReviews = (await idbGetAll<ReviewItem>(db, 'reviews')).filter(
+    (r) => r.appId === params.app.id
+  );
+  const byId = new Map<string, ReviewItem>();
+  for (const r of params.existingReviews || []) {
+    byId.set(r.id, r);
+  }
+  for (const r of idbAppReviews) {
+    byId.set(r.id, r);
+  }
+  byId.set(review.id, review);
+
+  const mergedReviews = Array.from(byId.values());
+  const computed = computeStats(mergedReviews);
+
+  // Guarantee count increments cleanly even if base app had counts without loaded review docs
+  const baseCount = Math.max(params.app.reviewCount || 0, (params.existingReviews || []).length);
+  const nextReviewCount = Math.max(computed.reviewCount, baseCount + 1);
+  let nextStats = computed;
+  if (nextReviewCount > computed.reviewCount) {
+    const dist = { ...(params.app.ratingDistribution || { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 }) };
+    const starKey = cleanRating as 1 | 2 | 3 | 4 | 5;
+    dist[starKey] = (dist[starKey] || 0) + 1;
+    const prevSum = (params.app.averageRating || 0) * baseCount;
+    const nextAvg = Number(((prevSum + cleanRating) / nextReviewCount).toFixed(1));
+    nextStats = {
+      averageRating: nextAvg,
+      reviewCount: nextReviewCount,
+      ratingDistribution: dist,
+    };
+  }
+
+  const currentPatch = await idbGet<AppStatsPatch>(db, 'appStats', params.app.id);
+  await idbPut(db, 'appStats', {
+    ...(currentPatch || {}),
+    appId: params.app.id,
+    downloads: currentPatch?.downloads ?? params.app.downloads,
+    averageRating: nextStats.averageRating,
+    reviewCount: nextStats.reviewCount,
+    ratingDistribution: nextStats.ratingDistribution,
+  });
+
+  const existingAppDoc = await idbGet<StoreApp>(db, 'apps', params.app.id);
+  const updatedApp: StoreApp = {
+    ...(existingAppDoc || params.app),
+    averageRating: nextStats.averageRating,
+    reviewCount: nextStats.reviewCount,
+    ratingDistribution: nextStats.ratingDistribution,
+  };
+  if (existingAppDoc) {
+    await idbPut(db, 'apps', updatedApp);
+  }
+
   return {
     review,
-    app: detail?.app ?? params.app,
+    app: updatedApp,
   };
 }
 
@@ -894,10 +1028,17 @@ export async function localMarkAppSynced(
   }
 }
 
-export async function localDeleteApp(appId: string, ownerUid: string): Promise<boolean> {
+export async function localDeleteApp(
+  appId: string,
+  ownerUid: string,
+  userEmail?: string | null
+): Promise<boolean> {
   const db = await openLocalDb();
   const app = await idbGet<StoreApp>(db, 'apps', appId);
-  if (!app || app.ownerUid !== ownerUid) {
+  if (!app) {
+    return false;
+  }
+  if (app.ownerUid && app.ownerUid !== ownerUid && !isAdminEmail(userEmail)) {
     return false;
   }
   await idbDelete(db, 'apps', appId);
