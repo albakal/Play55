@@ -1847,6 +1847,7 @@ async function startServer() {
     const safeUrl = escapeHtmlAttr(absUrl);
 
     let out = html
+      .replace(/<head>/i, `<head>\n    ${meta.injectBaseHref ? '<meta name="omran-ssr" content="1" />' : ''}`)
       .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
       .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i, `<meta name="description" content="${safeDesc}" />`)
       .replace(/<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:title" content="${safeTitle}" />`)

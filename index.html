@@ -2,6 +2,23 @@
 <html lang="ar" dir="rtl">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function () {
+        if (document.querySelector('meta[name="omran-ssr"]')) return;
+        var p = window.location.pathname;
+        var appM = /^(.*)\/(?:apps|app)\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(p);
+        if (appM) {
+          var base = (appM[1] || '') + '/';
+          window.location.replace(base + '?app=' + encodeURIComponent(appM[2]) + window.location.hash);
+          return;
+        }
+        var sM = /^(.*)\/s\/([a-zA-Z0-9_-]{4,32})\/?$/.exec(p);
+        if (sM) {
+          var sBase = (sM[1] || '') + '/';
+          window.location.replace(sBase + '?s=' + encodeURIComponent(sM[2]) + window.location.hash);
+        }
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Omran play store — متجر تثبيت تطبيقات أندرويد مباشرة</title>
     <meta name="description" content="متجر Omran play store لتصفح وتثبيت تطبيقات أندرويد بصيغة APK مباشرة مع روابط قصيرة ومراجعات المستخدمين." />

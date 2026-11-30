@@ -36,8 +36,10 @@ import {
 import type { DownloadedAppRecord } from '../utils/installHistory.ts';
 import {
   buildCanonicalAppPageUrl,
+  buildCompressedCanonicalAppUrl,
   buildCompressedShortShareUrl,
   buildPermanentAppShareUrl,
+  isGloballyHostedShareTarget,
   resolveStorePath,
 } from '../utils/shareLink.ts';
 import { shareShortLinkWithAppImage } from '../utils/shareWithImage.ts';
@@ -109,26 +111,25 @@ export function AppDetailView({
   const [helpfulVoted, setHelpfulVoted] = useState<Record<string, boolean>>({});
 
   const shareOpts = { preferPathShortLink: serverOnline, serverOnline };
-  const canonicalAppUrl = buildCanonicalAppPageUrl(app, {
-    preferPathShortLink: serverOnline || Boolean(app.serverSynced),
-    serverOnline: serverOnline || Boolean(app.serverSynced),
-  });
+  const [canonicalAppUrl, setCanonicalAppUrl] = useState<string>(() =>
+    buildCanonicalAppPageUrl(app, shareOpts)
+  );
   const [shortAppUrl, setShortAppUrl] = useState<string>(() =>
     buildPermanentAppShareUrl(app, shareOpts)
   );
 
   useEffect(() => {
     let active = true;
-    const syncInitial = buildPermanentAppShareUrl(app, {
-      preferPathShortLink: serverOnline,
-      serverOnline,
-    });
-    setShortAppUrl(syncInitial);
-    void buildCompressedShortShareUrl(app, {
-      preferPathShortLink: serverOnline,
-      serverOnline,
-    }).then((compressedUrl) => {
-      if (active) setShortAppUrl(compressedUrl);
+    const opts = { preferPathShortLink: serverOnline, serverOnline };
+    setCanonicalAppUrl(buildCanonicalAppPageUrl(app, opts));
+    setShortAppUrl(buildPermanentAppShareUrl(app, opts));
+    void Promise.all([
+      buildCompressedCanonicalAppUrl(app, opts),
+      buildCompressedShortShareUrl(app, opts),
+    ]).then(([compressedCanonical, compressedShort]) => {
+      if (!active) return;
+      setCanonicalAppUrl(compressedCanonical);
+      setShortAppUrl(compressedShort);
     });
     return () => {
       active = false;
@@ -157,7 +158,14 @@ export function AppDetailView({
     if (!showQrPanel) return;
     let cancelled = false;
     (async () => {
-      let qrTarget = shortAppUrl;
+      let qrTarget =
+        !isGloballyHostedShareTarget(app, { serverOnline }) && shortAppUrl.length > 2200
+          ? await buildCompressedShortShareUrl(app, {
+              preferPathShortLink: false,
+              serverOnline: false,
+              qrCompact: true,
+            })
+          : shortAppUrl;
       const storeApkUrl = new URL(
         resolveStorePath(`apps/${encodeURIComponent(app.id)}/download.apk?mode=open`),
         window.location.origin
@@ -191,7 +199,7 @@ export function AppDetailView({
     return () => {
       cancelled = true;
     };
-  }, [showQrPanel, app.id, shortAppUrl, serverOnline]);
+  }, [showQrPanel, app, shortAppUrl, serverOnline]);
 
   const handleDirectInstall = () => {
     onRequestInstall(app);
@@ -199,7 +207,11 @@ export function AppDetailView({
 
   const handleCopyCanonicalUrl = async () => {
     try {
-      await navigator.clipboard.writeText(canonicalAppUrl);
+      const liveCanonical = await buildCompressedCanonicalAppUrl(app, {
+        preferPathShortLink: serverOnline,
+        serverOnline,
+      });
+      await navigator.clipboard.writeText(liveCanonical || canonicalAppUrl);
       setCopiedCanonical(true);
       window.setTimeout(() => setCopiedCanonical(false), 2500);
     } catch {
@@ -209,7 +221,11 @@ export function AppDetailView({
 
   const handleCopyShortUrl = async () => {
     try {
-      await navigator.clipboard.writeText(shortAppUrl);
+      const liveShort = await buildCompressedShortShareUrl(app, {
+        preferPathShortLink: serverOnline,
+        serverOnline,
+      });
+      await navigator.clipboard.writeText(liveShort || shortAppUrl);
       setCopiedShare(true);
       window.setTimeout(() => setCopiedShare(false), 2500);
     } catch {
@@ -220,7 +236,11 @@ export function AppDetailView({
   const handleShareWithImage = async () => {
     setShareImageStatus(null);
     try {
-      const outcome = await shareShortLinkWithAppImage(app, shortAppUrl);
+      const liveShort = await buildCompressedShortShareUrl(app, {
+        preferPathShortLink: serverOnline,
+        serverOnline,
+      });
+      const outcome = await shareShortLinkWithAppImage(app, liveShort || shortAppUrl);
       if (outcome === 'shared-with-image') {
         setShareImageStatus('تمت مشاركة الرابط القصير مع صورة التطبيق');
       } else if (outcome === 'shared-link') {

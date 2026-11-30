@@ -53,6 +53,7 @@ import {
 } from '../utils/localStoreEngine.ts';
 import {
   buildCanonicalAppPageUrl,
+  buildCompressedCanonicalAppUrl,
   buildCompressedShortShareUrl,
   buildPermanentAppShareUrl,
   resolveStorePath,
@@ -212,21 +213,25 @@ export function UploadStudioView({
     }
   }, [editingApp]);
 
+  const resolveCanonicalUrlForApp = async (targetApp: StoreApp): Promise<string> => {
+    const isPathHost = Boolean(serverOnline && (targetApp.serverSynced || targetApp.syncedToCloud));
+    return buildCompressedCanonicalAppUrl(targetApp, {
+      preferPathShortLink: isPathHost,
+      serverOnline,
+    });
+  };
+
   const resolveShortUrlForApp = async (targetApp: StoreApp): Promise<string> => {
+    const isPathHost = Boolean(serverOnline && (targetApp.serverSynced || targetApp.syncedToCloud));
     return buildCompressedShortShareUrl(targetApp, {
-      preferPathShortLink: serverOnline || Boolean(targetApp.serverSynced),
+      preferPathShortLink: isPathHost,
       serverOnline,
     });
   };
 
   const handleCopyCanonicalLink = async (targetApp: StoreApp, explicitCanonical?: string) => {
     try {
-      const canonical =
-        explicitCanonical ||
-        buildCanonicalAppPageUrl(targetApp, {
-          preferPathShortLink: serverOnline || Boolean(targetApp.serverSynced),
-          serverOnline: serverOnline || Boolean(targetApp.serverSynced),
-        });
+      const canonical = explicitCanonical || (await resolveCanonicalUrlForApp(targetApp));
       await navigator.clipboard.writeText(canonical);
       setCopiedCanonicalId(targetApp.id);
       window.setTimeout(() => {
@@ -642,13 +647,19 @@ export function UploadStudioView({
         syncedToCloud,
       };
 
-      const isShareHosted = syncedToCloud || serverSynced;
+      const effectiveServerLive = Boolean(fromServer || serverOnline);
+      const isGlobalShare = syncedToCloud || (serverSynced && effectiveServerLive);
+      let canonicalUrl: string;
       let shareUrl: string;
-      if (isShareHosted) {
-        shareUrl = await buildCompressedShortShareUrl(finalApp, {
-          preferPathShortLink: serverSynced,
-          serverOnline: serverSynced,
-        });
+      if (isGlobalShare) {
+        const shareOpts = {
+          preferPathShortLink: serverSynced && effectiveServerLive,
+          serverOnline: effectiveServerLive,
+        };
+        [canonicalUrl, shareUrl] = await Promise.all([
+          buildCompressedCanonicalAppUrl(finalApp, shareOpts),
+          buildCompressedShortShareUrl(finalApp, shareOpts),
+        ]);
       } else {
         const compactIcon =
           (await compressImageDataUrlForCloud(finalApp.iconUrl, 11_000, 128)) || '';
@@ -657,20 +668,22 @@ export function UploadStudioView({
           const cs = await compressImageDataUrlForCloud(s, 9_500, 360);
           if (cs) compactShots.push(cs);
         }
-        shareUrl = await buildCompressedShortShareUrl(
-          {
-            ...finalApp,
-            iconUrl: compactIcon || finalApp.iconUrl,
-            screenshots: compactShots,
-          },
-          { preferPathShortLink: false, serverOnline: false }
-        );
+        const compactApp: StoreApp = {
+          ...finalApp,
+          iconUrl: compactIcon || finalApp.iconUrl,
+          screenshots: compactShots,
+        };
+        [canonicalUrl, shareUrl] = await Promise.all([
+          buildCompressedCanonicalAppUrl(compactApp, {
+            preferPathShortLink: false,
+            serverOnline: false,
+          }),
+          buildCompressedShortShareUrl(compactApp, {
+            preferPathShortLink: false,
+            serverOnline: false,
+          }),
+        ]);
       }
-
-      const canonicalUrl = buildCanonicalAppPageUrl(finalApp, {
-        preferPathShortLink: serverSynced,
-        serverOnline: serverSynced,
-      });
 
       setUploadProgress(100);
       setUploading(false);
@@ -1237,10 +1250,10 @@ export function UploadStudioView({
         ) : (
           <div className="divide-y divide-[#E8EAED]">
             {myApps.map((item) => {
-              const isHostedServer = Boolean(item.serverSynced || serverOnline);
+              const isHostedServer = Boolean(item.serverSynced && serverOnline);
               const canonicalLink = buildCanonicalAppPageUrl(item, {
                 preferPathShortLink: isHostedServer,
-                serverOnline: isHostedServer,
+                serverOnline,
               });
               const shortLink = buildPermanentAppShareUrl(item, {
                 preferPathShortLink: isHostedServer,
@@ -1292,14 +1305,18 @@ export function UploadStudioView({
                           </span>
                           <span
                             className={`text-[10px] font-semibold px-2 py-0.5 rounded-md inline-flex items-center gap-1 ${
-                              isHostedServer || item.hostedOnStore
+                              isHostedServer || item.syncedToCloud || item.hostedOnStore
                                 ? 'bg-[#E6F4EA] text-[#01875F]'
                                 : 'bg-amber-50 text-amber-700'
                             }`}
                           >
                             <HardDrive className="w-3 h-3" />
                             <span>
-                              {isHostedServer ? 'مستضاف على خوادم المتجر' : 'محفوظ في ذاكرة المتصفح'}
+                              {isHostedServer
+                                ? 'مستضاف على خوادم المتجر'
+                                : item.syncedToCloud
+                                ? 'متزامن سحابياً'
+                                : 'رابط مستقل ذاتي البيانات'}
                             </span>
                           </span>
                         </div>
@@ -1330,7 +1347,7 @@ export function UploadStudioView({
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => void handleCopyCanonicalLink(item, canonicalLink)}
+                        onClick={() => void handleCopyCanonicalLink(item)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-lg transition-colors"
                       >
                         <Copy className="w-3.5 h-3.5 text-[#01875F]" />

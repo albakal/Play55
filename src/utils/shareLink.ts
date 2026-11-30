@@ -227,6 +227,127 @@ function sanitizeImageRefForHash(url: string, maxDataLen: number): string {
   return '';
 }
 
+function compactImageViaCanvas(
+  src: string,
+  maxChars: number,
+  maxDim: number
+): Promise<string> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return Promise.resolve('');
+  }
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    if (/^https?:\/\//i.test(src)) {
+      try {
+        if (typeof window !== 'undefined' && new URL(src).origin !== window.location.origin) {
+          img.crossOrigin = 'anonymous';
+        }
+      } catch {
+        // Ignore URL parsing issues
+      }
+    }
+    img.onload = () => {
+      try {
+        const naturalW = img.naturalWidth || img.width || maxDim;
+        const naturalH = img.naturalHeight || img.height || maxDim;
+        const factors = [1, 0.72, 0.5, 0.34];
+        const attempts: Array<[string, number]> = [
+          ['image/webp', 0.78],
+          ['image/webp', 0.58],
+          ['image/jpeg', 0.68],
+          ['image/jpeg', 0.45],
+        ];
+        for (const factor of factors) {
+          const targetDim = Math.max(48, Math.round(maxDim * factor));
+          const ratio = Math.min(1, targetDim / Math.max(naturalW, naturalH, 1));
+          const width = Math.max(1, Math.round(naturalW * ratio));
+          const height = Math.max(1, Math.round(naturalH * ratio));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve('');
+            return;
+          }
+          ctx.clearRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          for (const [mime, quality] of attempts) {
+            const out = canvas.toDataURL(mime, quality);
+            if (out.startsWith(`data:${mime}`) && out.length <= maxChars) {
+              resolve(out);
+              return;
+            }
+          }
+        }
+        resolve('');
+      } catch {
+        resolve('');
+      }
+    };
+    img.onerror = () => resolve('');
+    img.src = src;
+  });
+}
+
+async function prepareImageForHashSnapshot(
+  rawUrl: string,
+  maxChars: number,
+  maxDim: number
+): Promise<string> {
+  const direct = sanitizeImageRefForHash(rawUrl, maxChars);
+  if (direct) return direct;
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+
+  if (trimmed.startsWith('data:image/')) {
+    return await compactImageViaCanvas(trimmed, maxChars, maxDim);
+  }
+
+  const normalizedRel = trimmed.replace(/^\/(?:Play55|Omran-?play-?store)(?=\/)/i, '');
+  const fetchTarget = normalizedRel.startsWith('/uploads/')
+    ? resolveStorePath(normalizedRel.slice(1))
+    : normalizedRel.startsWith('uploads/')
+    ? resolveStorePath(normalizedRel)
+    : normalizedRel.startsWith('blob:')
+    ? normalizedRel
+    : '';
+
+  if (!fetchTarget || typeof fetch !== 'function' || typeof URL === 'undefined') {
+    return '';
+  }
+
+  try {
+    const res = await fetch(fetchTarget);
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.startsWith('image/')) return '';
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      return await compactImageViaCanvas(objUrl, maxChars, maxDim);
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  } catch {
+    return '';
+  }
+}
+
+export async function compactAppImagesForSnapshot(app: StoreApp): Promise<StoreApp> {
+  const iconCandidate = await prepareImageForHashSnapshot(app.iconUrl, 12_000, 128);
+  const compactShots: string[] = [];
+  for (const s of (app.screenshots || []).slice(0, 2)) {
+    const compacted = await prepareImageForHashSnapshot(s, 9_500, 360);
+    if (compacted) compactShots.push(compacted);
+  }
+  return {
+    ...app,
+    iconUrl: iconCandidate || app.iconUrl,
+    screenshots: compactShots,
+  };
+}
+
 interface CompactShareSnapshot {
   v: 1;
   id: string;
@@ -264,9 +385,25 @@ export interface ShortLinkBuildOptions {
   pathnameOverride?: string;
   preferPathShortLink?: boolean;
   serverOnline?: boolean;
+  /** Omit screenshots and non-tiny icons so the URL stays small enough for QR codes. */
+  qrCompact?: boolean;
 }
 
-function buildCompactSnapshotPayload(app: StoreApp): CompactShareSnapshot {
+export function isGloballyHostedShareTarget(
+  app: Pick<StoreApp, 'id' | 'syncedToCloud' | 'serverSynced'>,
+  opts?: Pick<ShortLinkBuildOptions, 'serverOnline'>
+): boolean {
+  if (app.syncedToCloud || FALLBACK_APP_IDS.has(app.id)) {
+    return true;
+  }
+  // Full-stack server routes (/apps/:id, /s/:code) only resolve when on an active Express server
+  if (app.serverSynced && opts?.serverOnline) {
+    return true;
+  }
+  return false;
+}
+
+function buildCompactSnapshotPayload(app: StoreApp, qrCompact = false): CompactShareSnapshot {
   return {
     v: 1,
     id: app.id,
@@ -274,19 +411,23 @@ function buildCompactSnapshotPayload(app: StoreApp): CompactShareSnapshot {
     dev: app.developer.slice(0, 120),
     cat: app.category,
     sd: app.shortDescription.slice(0, 240),
-    fd: app.fullDescription.slice(0, 1400),
-    wn: (app.whatsNew || '').slice(0, 400),
+    fd: app.fullDescription.slice(0, qrCompact ? 300 : 1400),
+    wn: (app.whatsNew || '').slice(0, qrCompact ? 120 : 400),
     pkg: app.packageName.slice(0, 160),
     vn: app.versionName.slice(0, 64),
     vc: app.versionCode.slice(0, 32),
     ma: app.minAndroid.slice(0, 40),
     ar: app.ageRating.slice(0, 16),
     sz: Number(app.sizeMB.toFixed(2)),
-    ic: sanitizeImageRefForHash(app.iconUrl, 12_000) || undefined,
-    sc: (app.screenshots || [])
-      .map((s) => sanitizeImageRefForHash(s, 9_500))
-      .filter(Boolean)
-      .slice(0, 2),
+    ic: qrCompact
+      ? sanitizeImageRefForHash(app.iconUrl, 450) || undefined
+      : sanitizeImageRefForHash(app.iconUrl, 12_000) || undefined,
+    sc: qrCompact
+      ? []
+      : (app.screenshots || [])
+          .map((s) => sanitizeImageRefForHash(s, 9_500))
+          .filter(Boolean)
+          .slice(0, 2),
     fn: (app.apkFilename || '').slice(0, 180) || undefined,
     hc: app.hasCustomApk,
     bm: app.isBinaryManifest,
@@ -364,10 +505,56 @@ function hydrateSnapshotPayload(
   };
 }
 
+function appendSyncSnapshotHash(baseUrl: string, app: StoreApp, qrCompact = false): string {
+  const compact = buildCompactSnapshotPayload(app, qrCompact);
+  const maxEncoded = qrCompact ? 1800 : 36_000;
+  try {
+    let encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
+    while (encoded.length > maxEncoded && compact.sc && compact.sc.length > 0) {
+      compact.sc.pop();
+      encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
+    }
+    if (encoded.length > maxEncoded) {
+      delete compact.ic;
+      compact.sc = [];
+      encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
+    }
+    return `${baseUrl}#p55=${encoded}`;
+  } catch {
+    return baseUrl;
+  }
+}
+
+async function appendCompressedSnapshotHash(
+  syncUrlWithHash: string,
+  app: StoreApp,
+  qrCompact = false
+): Promise<string> {
+  const preparedApp = qrCompact ? app : await compactAppImagesForSnapshot(app);
+  const compact = buildCompactSnapshotPayload(preparedApp, qrCompact);
+  const rawJson = JSON.stringify(compact);
+  const compressed = await deflateStringToBase64Url(rawJson);
+  const basePart = syncUrlWithHash.split('#')[0];
+  if (!compressed) {
+    return appendSyncSnapshotHash(basePart, preparedApp, qrCompact);
+  }
+  const candidate = `${basePart}#p55z=${compressed}`;
+  if (qrCompact && candidate.length > 2200) {
+    const stripped = buildCompactSnapshotPayload(preparedApp, true);
+    delete stripped.ic;
+    const minimalCompressed = await deflateStringToBase64Url(JSON.stringify(stripped));
+    if (minimalCompressed) {
+      return `${basePart}#p55z=${minimalCompressed}`;
+    }
+  }
+  return candidate;
+}
+
 /**
  * Builds the canonical permanent internal app page URL on our store's own domain:
  * - Full-stack server: https://host/apps/APP_ID
- * - Static fallback: https://host/?app=APP_ID
+ * - Cloud-synced (Firestore): https://host/path/?app=APP_ID
+ * - Offline/local-only fallback: embeds #p55= snapshot so recipients never hit a dead page
  */
 export function buildCanonicalAppPageUrl(
   app: StoreApp,
@@ -380,11 +567,31 @@ export function buildCanonicalAppPageUrl(
     opts?.pathnameOverride ??
     (typeof window !== 'undefined' ? getAppBasePathname(window.location.pathname) : '/');
   const pathname = rawPath.endsWith('/') ? rawPath : `${rawPath}/`;
-  if (app.serverSynced || opts?.serverOnline || opts?.preferPathShortLink) {
+
+  if (opts?.serverOnline && (app.serverSynced || app.syncedToCloud || opts?.preferPathShortLink)) {
     const cleanBase = pathname === '/' ? '' : pathname.replace(/\/$/, '');
-    return `${origin}${cleanBase}/apps/${encodeURIComponent(app.id)}`;
+    const pathUrl = `${origin}${cleanBase}/apps/${encodeURIComponent(app.id)}`;
+    return isGloballyHostedShareTarget(app, opts)
+      ? pathUrl
+      : appendSyncSnapshotHash(pathUrl, app, opts?.qrCompact);
   }
-  return `${origin}${pathname}?app=${encodeURIComponent(app.id)}`;
+
+  const queryUrl = `${origin}${pathname}?app=${encodeURIComponent(app.id)}`;
+  if (isGloballyHostedShareTarget(app, opts)) {
+    return queryUrl;
+  }
+  return appendSyncSnapshotHash(queryUrl, app, opts?.qrCompact);
+}
+
+export async function buildCompressedCanonicalAppUrl(
+  app: StoreApp,
+  opts?: ShortLinkBuildOptions
+): Promise<string> {
+  const syncUrl = buildCanonicalAppPageUrl(app, opts);
+  if (isGloballyHostedShareTarget(app, opts)) {
+    return syncUrl;
+  }
+  return await appendCompressedSnapshotHash(syncUrl, app, opts?.qrCompact);
 }
 
 /**
@@ -414,8 +621,8 @@ export function buildPermanentAppShareUrl(
     ? app.shortCode
     : generateShortCodeForAppId(app.id);
 
-  if (app.syncedToCloud || app.serverSynced || opts.serverOnline || FALLBACK_APP_IDS.has(app.id)) {
-    if (opts.preferPathShortLink) {
+  if (isGloballyHostedShareTarget(app, opts)) {
+    if (opts.serverOnline && opts.preferPathShortLink) {
       const cleanBase = pathname === '/' ? '' : pathname.replace(/\/$/, '');
       return `${origin}${cleanBase}/s/${code}`;
     }
@@ -423,23 +630,7 @@ export function buildPermanentAppShareUrl(
   }
 
   const baseUrl = `${origin}${pathname}?s=${code}`;
-  const compact = buildCompactSnapshotPayload(app);
-
-  try {
-    let encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
-    while (encoded.length > 36_000 && compact.sc && compact.sc.length > 0) {
-      compact.sc.pop();
-      encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
-    }
-    if (encoded.length > 36_000) {
-      delete compact.ic;
-      compact.sc = [];
-      encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
-    }
-    return `${baseUrl}#p55=${encoded}`;
-  } catch {
-    return baseUrl;
-  }
+  return appendSyncSnapshotHash(baseUrl, app, opts.qrCompact);
 }
 
 export async function buildCompressedShortShareUrl(
@@ -447,17 +638,10 @@ export async function buildCompressedShortShareUrl(
   opts?: ShortLinkBuildOptions
 ): Promise<string> {
   const syncUrl = buildPermanentAppShareUrl(app, opts);
-  if (!syncUrl.includes('#p55=')) {
+  if (isGloballyHostedShareTarget(app, opts)) {
     return syncUrl;
   }
-  const compact = buildCompactSnapshotPayload(app);
-  const rawJson = JSON.stringify(compact);
-  const compressed = await deflateStringToBase64Url(rawJson);
-  if (!compressed) return syncUrl;
-
-  const basePart = syncUrl.split('#')[0];
-  const candidate = `${basePart}#p55z=${compressed}`;
-  return candidate.length < syncUrl.length ? candidate : syncUrl;
+  return await appendCompressedSnapshotHash(syncUrl, app, opts?.qrCompact);
 }
 
 export function decodeSharedAppSnapshot(
@@ -471,7 +655,7 @@ export function decodeSharedAppSnapshot(
     const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
     if (!hash) return null;
 
-    const match = /(?:^|&)p55=([A-Za-z0-9_-]+)/.exec(hash);
+    const match = /(?:^|[&/?])p55=([A-Za-z0-9_-]+)/.exec(hash);
     if (!match?.[1]) return null;
 
     const parsed = JSON.parse(decodeBase64UrlUtf8(match[1])) as Partial<CompactShareSnapshot>;
@@ -494,7 +678,7 @@ export async function decodeSharedAppSnapshotAsync(
     const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
     if (!hash) return null;
 
-    const match = /(?:^|&)p55z=([A-Za-z0-9_-]+)/.exec(hash);
+    const match = /(?:^|[&/?])p55z=([A-Za-z0-9_-]+)/.exec(hash);
     if (!match?.[1]) return null;
 
     const jsonText = await inflateBase64UrlToString(match[1]);

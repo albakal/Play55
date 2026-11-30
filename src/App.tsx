@@ -56,12 +56,14 @@ import {
 } from './utils/installHistory.ts';
 import type { DownloadedAppRecord } from './utils/installHistory.ts';
 import {
+  buildCompressedCanonicalAppUrl,
   decodeSharedAppSnapshotAsync,
   extractAppIdFromLocation,
   extractShortCodeFromLocation,
   FALLBACK_APP_IDS,
   generateShortCodeForAppId,
   getAppBasePathname,
+  isGloballyHostedShareTarget,
   resolveStorePath,
 } from './utils/shareLink.ts';
 import { StoreHeader } from './components/StoreHeader.tsx';
@@ -535,6 +537,31 @@ export default function App() {
     };
   }, [apps, currentUser]);
 
+  const selectedAppIdRef = useRef<string | null>(selectedAppId);
+  useEffect(() => {
+    selectedAppIdRef.current = selectedAppId;
+  }, [selectedAppId]);
+
+  const syncBrowserAddressBarForApp = useCallback(
+    async (resolvedApp: StoreApp, isBackendLive: boolean) => {
+      if (isGloballyHostedShareTarget(resolvedApp, { serverOnline: isBackendLive })) {
+        return;
+      }
+      try {
+        const selfContainedUrl = await buildCompressedCanonicalAppUrl(resolvedApp, {
+          preferPathShortLink: false,
+          serverOnline: false,
+        });
+        if (selectedAppIdRef.current === resolvedApp.id && selfContainedUrl.includes('#p55')) {
+          window.history.replaceState({ appId: resolvedApp.id }, '', selfContainedUrl);
+        }
+      } catch {
+        // Ignore history API issues
+      }
+    },
+    []
+  );
+
   const syncAppQueryUrl = useCallback(
     (appId: string | null) => {
       try {
@@ -550,7 +577,9 @@ export default function App() {
             url.pathname = basePath;
             url.searchParams.set('app', appId);
           }
-          url.hash = '';
+          if (!url.hash.startsWith('#p55=') && !url.hash.startsWith('#p55z=')) {
+            url.hash = '';
+          }
         } else {
           url.pathname = basePath;
           url.searchParams.delete('app');
@@ -624,6 +653,7 @@ export default function App() {
     async (appId: string, pushHistory = true) => {
       setPendingShortCode(null);
       setSelectedAppId(appId);
+      selectedAppIdRef.current = appId;
       setDetailError(null);
       setLoadingDetail(true);
       if (pushHistory) {
@@ -636,12 +666,21 @@ export default function App() {
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
 
+      const hasHashSnapshot =
+        typeof window !== 'undefined' &&
+        (window.location.hash.includes('p55=') || window.location.hash.includes('p55z='));
+      const snapshotPromise = hasHashSnapshot
+        ? decodeSharedAppSnapshotAsync(appId).then((res) => res ?? decodeSharedAppSnapshotAsync())
+        : Promise.resolve(null);
+
       try {
+        let effectiveServerOnline = serverOnline;
         let backendDetail: AppDetailResponse | null = null;
         try {
           const res = await fetch(resolveStorePath(`api/apps/${encodeURIComponent(appId)}`));
           const contentType = res.headers.get('content-type') || '';
           if (res.ok && contentType.includes('application/json')) {
+            effectiveServerOnline = true;
             setServerOnline(true);
             backendDetail = (await res.json()) as AppDetailResponse;
           }
@@ -649,7 +688,13 @@ export default function App() {
           // Backend unavailable
         }
 
-        const cloudDetail = await cloudGetAppDetail(appId).catch(() => null);
+        const cloudFetchPromise = cloudGetAppDetail(appId).catch(() => null);
+        const cloudDetail = hasHashSnapshot
+          ? await Promise.race([
+              cloudFetchPromise,
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 3500)),
+            ])
+          : await cloudFetchPromise;
 
         if (backendDetail && cloudDetail) {
           const [mergedApp] = mergeAppLists(
@@ -660,40 +705,51 @@ export default function App() {
             cloudDetail.reviews.length >= backendDetail.reviews.length
               ? cloudDetail.reviews
               : backendDetail.reviews;
-          setDetailData(await applyLocalDetailOverlay({ app: mergedApp, reviews: mergedReviews }));
+          const finalDetail = await applyLocalDetailOverlay({
+            app: mergedApp,
+            reviews: mergedReviews,
+          });
+          setDetailData(finalDetail);
           return;
         }
 
         if (cloudDetail) {
-          setDetailData(await applyLocalDetailOverlay(cloudDetail));
+          const finalDetail = await applyLocalDetailOverlay(cloudDetail);
+          setDetailData(finalDetail);
           return;
         }
 
         if (backendDetail) {
-          setDetailData(
-            await applyLocalDetailOverlay({
-              app: {
-                ...backendDetail.app,
-                serverSynced: true,
-                syncedToCloud:
-                  FALLBACK_APP_IDS.has(backendDetail.app.id) ||
-                  Boolean(backendDetail.app.syncedToCloud),
-              },
-              reviews: backendDetail.reviews,
-            })
-          );
+          const finalDetail = await applyLocalDetailOverlay({
+            app: {
+              ...backendDetail.app,
+              serverSynced: true,
+              syncedToCloud:
+                FALLBACK_APP_IDS.has(backendDetail.app.id) ||
+                Boolean(backendDetail.app.syncedToCloud),
+            },
+            reviews: backendDetail.reviews,
+          });
+          setDetailData(finalDetail);
+          void syncBrowserAddressBarForApp(finalDetail.app, effectiveServerOnline);
           return;
         }
 
         const localDetail = await localGetAppDetail(appId).catch(() => null);
         if (localDetail) {
-          setDetailData(await applyLocalDetailOverlay(localDetail));
+          const finalDetail = await applyLocalDetailOverlay(localDetail);
+          setDetailData(finalDetail);
+          void syncBrowserAddressBarForApp(finalDetail.app, effectiveServerOnline);
           return;
         }
 
-        const snapshotApp = await decodeSharedAppSnapshotAsync(appId);
+        const snapshotApp =
+          (await snapshotPromise) ||
+          (await decodeSharedAppSnapshotAsync(appId)) ||
+          (await decodeSharedAppSnapshotAsync());
         if (snapshotApp) {
-          setDetailData(await applyLocalDetailOverlay({ app: snapshotApp, reviews: [] }));
+          const finalDetail = await applyLocalDetailOverlay({ app: snapshotApp, reviews: [] });
+          setDetailData(finalDetail);
           return;
         }
 
@@ -703,7 +759,7 @@ export default function App() {
         setLoadingDetail(false);
       }
     },
-    [applyLocalDetailOverlay, mergeAppLists, syncAppQueryUrl]
+    [applyLocalDetailOverlay, mergeAppLists, serverOnline, syncAppQueryUrl, syncBrowserAddressBarForApp]
   );
 
   const openShortCodeDetail = useCallback(
