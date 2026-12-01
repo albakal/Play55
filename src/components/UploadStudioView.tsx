@@ -847,6 +847,10 @@ export function UploadStudioView({
           screenshots: candidateScreenshots,
           syncedToCloud: false,
         };
+        if (!serverOnline) {
+          cloudSyncWarning =
+            'تم إنشاء رابط مضغوط يعمل عبر واتساب. للحصول على رابط سحابي قصير جداً (مثل ?s=xxxxxx) يعمل من أي هاتف مع كل الصور، فعّل المزامنة السحابية عبر حساب Google.';
+        }
       }
 
       if (fromServer || serverOnline) {
@@ -911,16 +915,11 @@ export function UploadStudioView({
         ]);
       } else {
         const compactIcon =
-          (await compressImageDataUrlForCloud(finalApp.iconUrl, 11_000, 128)) || '';
-        const compactShots: string[] = [];
-        for (const s of (finalApp.screenshots || []).slice(0, 2)) {
-          const cs = await compressImageDataUrlForCloud(s, 9_500, 360);
-          if (cs) compactShots.push(cs);
-        }
+          (await compressImageDataUrlForCloud(finalApp.iconUrl, 850, 64)) || '';
         const compactApp: StoreApp = {
           ...finalApp,
           iconUrl: compactIcon || finalApp.iconUrl,
-          screenshots: compactShots,
+          screenshots: [],
         };
         [canonicalUrl, shareUrl] = await Promise.all([
           buildCompressedCanonicalAppUrl(compactApp, {
@@ -1341,14 +1340,25 @@ export function UploadStudioView({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void onSignOut()}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#5F6368] hover:text-[#202124] bg-white border border-[#DADCE0] rounded-xl transition-colors"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          <span>تسجيل الخروج</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {user.provider !== 'google' && (
+            <button
+              type="button"
+              onClick={() => void onGoogleSignIn()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#01875F] bg-[#E6F4EA] hover:bg-[#D5ECD9] border border-[#01875F]/25 rounded-xl transition-colors"
+            >
+              <span>تفعيل المزامنة السحابية (Google)</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void onSignOut()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#5F6368] hover:text-[#202124] bg-white border border-[#DADCE0] rounded-xl transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>تسجيل الخروج</span>
+          </button>
+        </div>
       </div>
 
       {/* GitHub Integration & Direct Releases Hosting Card */}
@@ -1611,9 +1621,18 @@ export function UploadStudioView({
           </div>
 
           {lastSavedBanner.cloudSyncWarning && (
-            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5 leading-relaxed">
-              {lastSavedBanner.cloudSyncWarning}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5 leading-relaxed">
+              <span>{lastSavedBanner.cloudSyncWarning}</span>
+              {user.provider !== 'google' && (
+                <button
+                  type="button"
+                  onClick={() => void onGoogleSignIn()}
+                  className="px-3 py-1.5 text-[11px] font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-lg shrink-0"
+                >
+                  ربط Google الآن
+                </button>
+              )}
+            </div>
           )}
         </section>
       )}

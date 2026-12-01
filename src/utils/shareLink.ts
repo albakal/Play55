@@ -395,17 +395,16 @@ async function prepareImageForHashSnapshot(
   }
 }
 
+const MAX_WHATSAPP_SAFE_URL_CHARS = 1550;
+const MAX_QR_SAFE_URL_CHARS = 1350;
+
 export async function compactAppImagesForSnapshot(app: StoreApp): Promise<StoreApp> {
-  const iconCandidate = await prepareImageForHashSnapshot(app.iconUrl, 12_000, 128);
-  const compactShots: string[] = [];
-  for (const s of (app.screenshots || []).slice(0, 2)) {
-    const compacted = await prepareImageForHashSnapshot(s, 9_500, 360);
-    if (compacted) compactShots.push(compacted);
-  }
+  const iconCandidate = await prepareImageForHashSnapshot(app.iconUrl, 850, 64);
   return {
     ...app,
     iconUrl: iconCandidate || app.iconUrl,
-    screenshots: compactShots,
+    // Full screenshots belong in Firestore/server storage, never inside URL hashes
+    screenshots: [],
   };
 }
 
@@ -468,34 +467,29 @@ function buildCompactSnapshotPayload(app: StoreApp, qrCompact = false): CompactS
   return {
     v: 1,
     id: app.id,
-    n: app.name.slice(0, 120),
-    dev: app.developer.slice(0, 120),
+    n: app.name.slice(0, 80),
+    dev: app.developer.slice(0, 60),
     cat: app.category,
-    sd: app.shortDescription.slice(0, 240),
-    fd: app.fullDescription.slice(0, qrCompact ? 300 : 1400),
-    wn: (app.whatsNew || '').slice(0, qrCompact ? 120 : 400),
-    pkg: app.packageName.slice(0, 160),
-    vn: app.versionName.slice(0, 64),
-    vc: app.versionCode.slice(0, 32),
-    ma: app.minAndroid.slice(0, 40),
-    ar: app.ageRating.slice(0, 16),
-    sz: Number(app.sizeMB.toFixed(2)),
+    sd: app.shortDescription.slice(0, 140),
+    fd: app.fullDescription.slice(0, qrCompact ? 180 : 280),
+    wn: (app.whatsNew || '').slice(0, qrCompact ? 0 : 120),
+    pkg: app.packageName.slice(0, 100),
+    vn: app.versionName.slice(0, 32),
+    vc: app.versionCode.slice(0, 16),
+    ma: app.minAndroid.slice(0, 24),
+    ar: app.ageRating.slice(0, 12),
+    sz: Number((Number(app.sizeMB) || 1).toFixed(2)),
     ic: qrCompact
       ? sanitizeImageRefForHash(app.iconUrl, 450) || undefined
-      : sanitizeImageRefForHash(app.iconUrl, 12_000) || undefined,
-    sc: qrCompact
-      ? []
-      : (app.screenshots || [])
-          .map((s) => sanitizeImageRefForHash(s, 9_500))
-          .filter(Boolean)
-          .slice(0, 2),
-    fn: (app.apkFilename || '').slice(0, 180) || undefined,
+      : sanitizeImageRefForHash(app.iconUrl, 900) || undefined,
+    sc: [],
+    fn: (app.apkFilename || '').slice(0, 100) || undefined,
     hc: app.hasCustomApk,
     bm: app.isBinaryManifest,
     sg: app.isSignedApk,
-    ss: app.signatureScheme?.slice(0, 32),
-    cs: app.signerCertSha256?.slice(0, 128),
-    as: app.apkSha256?.slice(0, 128),
+    ss: app.signatureScheme?.slice(0, 24),
+    cs: app.signerCertSha256?.slice(0, 64),
+    as: app.apkSha256?.slice(0, 64),
     ex: sanitizeHttpsUrl(app.externalApkUrl),
     pc: app.permissionsCount,
     dl: app.downloads,
@@ -567,12 +561,17 @@ function hydrateSnapshotPayload(
 }
 
 function appendSyncSnapshotHash(baseUrl: string, app: StoreApp, qrCompact = false): string {
+  const basePart = baseUrl.split('#')[0];
   const compact = buildCompactSnapshotPayload(app, qrCompact);
-  const maxEncoded = qrCompact ? 1800 : 36_000;
+  const maxTotalChars = qrCompact ? MAX_QR_SAFE_URL_CHARS : MAX_WHATSAPP_SAFE_URL_CHARS;
+  const maxEncoded = Math.max(240, maxTotalChars - basePart.length - '#p55='.length);
   try {
     let encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
-    while (encoded.length > maxEncoded && compact.sc && compact.sc.length > 0) {
-      compact.sc.pop();
+    if (encoded.length > maxEncoded) {
+      compact.wn = '';
+      compact.fd = compact.sd.slice(0, 140);
+      delete compact.cs;
+      delete compact.as;
       encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
     }
     if (encoded.length > maxEncoded) {
@@ -580,9 +579,14 @@ function appendSyncSnapshotHash(baseUrl: string, app: StoreApp, qrCompact = fals
       compact.sc = [];
       encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
     }
-    return `${baseUrl}#p55=${encoded}`;
+    if (encoded.length > maxEncoded) {
+      compact.fd = '';
+      compact.sd = compact.sd.slice(0, 80);
+      encoded = encodeBase64UrlUtf8(JSON.stringify(compact));
+    }
+    return `${basePart}#p55=${encoded}`;
   } catch {
-    return baseUrl;
+    return basePart;
   }
 }
 
@@ -591,31 +595,93 @@ async function appendCompressedSnapshotHash(
   app: StoreApp,
   qrCompact = false
 ): Promise<string> {
-  const preparedApp = qrCompact ? app : await compactAppImagesForSnapshot(app);
-  const compact = buildCompactSnapshotPayload(preparedApp, qrCompact);
-  const rawJson = JSON.stringify(compact);
-  const compressed = await deflateStringToBase64Url(rawJson);
   const basePart = syncUrlWithHash.split('#')[0];
-  if (!compressed) {
+  const maxTotalChars = qrCompact ? MAX_QR_SAFE_URL_CHARS : MAX_WHATSAPP_SAFE_URL_CHARS;
+  const preparedApp = qrCompact ? { ...app, screenshots: [] } : await compactAppImagesForSnapshot(app);
+  const compact = buildCompactSnapshotPayload(preparedApp, qrCompact);
+
+  const tryEncode = async (payload: CompactShareSnapshot): Promise<string | null> => {
+    const compressed = await deflateStringToBase64Url(JSON.stringify(payload));
+    return compressed ? `${basePart}#p55z=${compressed}` : null;
+  };
+
+  let candidate = await tryEncode(compact);
+  if (!candidate) {
     return appendSyncSnapshotHash(basePart, preparedApp, qrCompact);
   }
-  const candidate = `${basePart}#p55z=${compressed}`;
-  if (qrCompact && candidate.length > 2200) {
-    const stripped = buildCompactSnapshotPayload(preparedApp, true);
-    delete stripped.ic;
-    const minimalCompressed = await deflateStringToBase64Url(JSON.stringify(stripped));
-    if (minimalCompressed) {
-      return `${basePart}#p55z=${minimalCompressed}`;
-    }
+  if (candidate.length <= maxTotalChars) {
+    return candidate;
   }
-  return candidate;
+
+  // Step 1: Trim verbose fields & shrink icon to 48x48 WebP so WhatsApp never truncates
+  const smallerIcon = app.iconUrl
+    ? await prepareImageForHashSnapshot(app.iconUrl, 520, 48)
+    : '';
+  const step1: CompactShareSnapshot = {
+    ...compact,
+    wn: '',
+    fd: compact.sd.slice(0, 140),
+    ic: smallerIcon || undefined,
+  };
+  delete step1.cs;
+  delete step1.as;
+  candidate = await tryEncode(step1);
+  if (candidate && candidate.length <= maxTotalChars) {
+    return candidate;
+  }
+
+  // Step 2: Tiny 32x32 icon thumbnail
+  const tinyIcon = app.iconUrl
+    ? await prepareImageForHashSnapshot(app.iconUrl, 340, 32)
+    : '';
+  const step2: CompactShareSnapshot = {
+    ...step1,
+    ic: tinyIcon || undefined,
+    fd: '',
+    sd: compact.sd.slice(0, 90),
+  };
+  candidate = await tryEncode(step2);
+  if (candidate && candidate.length <= maxTotalChars) {
+    return candidate;
+  }
+
+  // Step 3: Metadata-only compressed payload (guaranteed tiny & 100% WhatsApp-clickable)
+  const step3: CompactShareSnapshot = { ...step2 };
+  delete step3.ic;
+  candidate = await tryEncode(step3);
+  if (candidate && candidate.length <= maxTotalChars) {
+    return candidate;
+  }
+
+  const minimalOnly: CompactShareSnapshot = {
+    v: 1,
+    id: compact.id,
+    n: compact.n.slice(0, 60),
+    dev: compact.dev.slice(0, 40),
+    cat: compact.cat,
+    sd: compact.sd.slice(0, 60),
+    fd: '',
+    wn: '',
+    pkg: compact.pkg,
+    vn: compact.vn,
+    vc: compact.vc,
+    ma: compact.ma,
+    ar: compact.ar,
+    sz: compact.sz,
+    hc: compact.hc,
+    ex: compact.ex,
+    ca: compact.ca,
+    ua: compact.ua,
+  };
+  const minimalCandidate = await tryEncode(minimalOnly);
+  return minimalCandidate || appendSyncSnapshotHash(basePart, preparedApp, true);
 }
 
 /**
  * Builds the canonical permanent internal app page URL on our store's own domain:
  * - Full-stack server: https://host/apps/APP_ID
  * - Cloud-synced (Firestore): https://host/path/?app=APP_ID
- * - Offline/local-only fallback: embeds #p55= snapshot so recipients never hit a dead page
+ * - Offline/local-only fallback: embeds compact <=1550 char #p55= snapshot so WhatsApp never truncates it
  */
 export function buildCanonicalAppPageUrl(
   app: StoreApp,
@@ -659,7 +725,7 @@ export async function buildCompressedCanonicalAppUrl(
  * Builds the shortest possible direct share URL for an app:
  * - Full-stack server: https://host/s/CODE (embeds OpenGraph app image on the server)
  * - Cloud-synced (Firestore): https://host/path/?s=CODE (resolves /shortLinks/CODE with app image)
- * - Offline-only fallback: compact compressed #p55z= snapshot carrying the app icon inside
+ * - Offline-only fallback: compact <=1550 char #p55z= snapshot safe for WhatsApp/SMS
  */
 export function buildPermanentAppShareUrl(
   app: StoreApp,

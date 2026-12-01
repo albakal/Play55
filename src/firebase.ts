@@ -603,7 +603,13 @@ export async function cloudPublishOrUpdateApp(
   if (!fbUser || !fbUser.emailVerified || !isValidAppId(appData.id)) {
     return { ok: false };
   }
-  if (appData.ownerUid && appData.ownerUid !== fbUser.uid && !isAdminEmail(fbUser.email)) {
+  if (
+    isUpdate &&
+    appData.syncedToCloud &&
+    appData.ownerUid &&
+    appData.ownerUid !== fbUser.uid &&
+    !isAdminEmail(fbUser.email)
+  ) {
     return { ok: false };
   }
 

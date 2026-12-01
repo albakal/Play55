@@ -545,7 +545,9 @@ export default function App() {
 
     const candidates = apps.filter(
       (a) =>
-        a.ownerUid === currentUser.uid &&
+        (a.ownerUid === currentUser.uid ||
+          !a.syncedToCloud ||
+          isAdminUser(currentUser)) &&
         (!a.syncedToCloud || needsCloudMediaRepair(a)) &&
         !FALLBACK_APP_IDS.has(a.id) &&
         !autoSyncedIdsRef.current.has(a.id)
@@ -816,7 +818,11 @@ export default function App() {
         }
 
         setDetailData(null);
-        setDetailError('التطبيق المطلوب غير موجود أو تم حذفه.');
+        setDetailError(
+          hasHashSnapshot
+            ? 'تعذر قراءة بيانات الرابط لأن الرابط طويل أو انقطع أثناء الإرسال. اطلب من المطور إرسال الرابط القصير الجديد.'
+            : 'التطبيق المطلوب غير موجود أو تم حذفه.'
+        );
       } finally {
         setLoadingDetail(false);
       }
@@ -927,7 +933,11 @@ export default function App() {
         }
 
         setDetailData(null);
-        setDetailError('الرابط القصير غير صالح أو أن التطبيق المطلوب قد تم حذفه.');
+        setDetailError(
+          window.location.hash.includes('p55')
+            ? 'تعذر قراءة الرابط القصير لأن بياناته انقطعت أثناء الإرسال. اطلب من المطور إعادة مشاركة الرابط الجديد.'
+            : 'الرابط القصير غير صالح أو أن التطبيق المطلوب قد تم حذفه.'
+        );
       } finally {
         setLoadingDetail(false);
       }
@@ -1178,6 +1188,7 @@ export default function App() {
               serverOnline={serverOnline}
               getAuthToken={getAuthToken}
               onBack={() => {
+                setPendingSnapshotRoute(false);
                 setPendingShortCode(null);
                 setSelectedAppId(null);
                 setDetailData(null);
