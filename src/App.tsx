@@ -364,145 +364,6 @@ export default function App() {
     return null;
   }, [manualToken]);
 
-  useEffect(() => {
-    const handleOAuthMessage = async (event: MessageEvent) => {
-      const origin = event.origin || '';
-      const allowedOrigin =
-        origin === window.location.origin ||
-        origin.endsWith('.run.app') ||
-        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
-      if (!allowedOrigin) return;
-
-      const payload = event.data as { type?: string; message?: string } | null;
-      if (!payload || typeof payload.type !== 'string') return;
-
-      if (payload.type === 'GITHUB_OAUTH_ERROR') {
-        setAuthError(payload.message || 'تعذر إتمام الربط مع GitHub.');
-        return;
-      }
-
-      if (payload.type === 'GITHUB_OAUTH_SUCCESS') {
-        setAuthError(null);
-        try {
-          const headers: Record<string, string> = {};
-          if (auth.currentUser) {
-            const idToken = await auth.currentUser.getIdToken().catch(() => null);
-            if (idToken) headers.Authorization = `Bearer ${idToken}`;
-          }
-          const res = await fetch(resolveStorePath('api/auth/session-token'), {
-            credentials: 'include',
-            headers,
-          });
-          const ct = res.headers.get('content-type') || '';
-          if (res.ok && ct.includes('application/json')) {
-            const data = (await res.json()) as {
-              token?: string | null;
-              user?: DeveloperSessionUser;
-            };
-            if (data.token) {
-              setManualToken(data.token);
-            }
-            if (data.user) {
-              setCurrentUser({
-                ...data.user,
-                isAdmin: isAdminUser(data.user),
-              });
-            }
-          }
-        } catch {
-          setAuthError('تمت المصادقة عبر GitHub ولكن تعذر تحديث الجلسة تلقائياً، أعد تحديث الصفحة.');
-        }
-      }
-    };
-
-    window.addEventListener('message', handleOAuthMessage);
-    return () => window.removeEventListener('message', handleOAuthMessage);
-  }, []);
-
-  const handleGitHubAuth = useCallback(
-    async (mode: 'login' | 'link' = 'login') => {
-      setAuthError(null);
-      try {
-        const token = mode === 'link' ? await getAuthToken() : null;
-        const headers: Record<string, string> = {};
-        if (token) headers.Authorization = `Bearer ${token}`;
-
-        const res = await fetch(
-          resolveStorePath(`api/auth/github/url?mode=${encodeURIComponent(mode)}`),
-          {
-            credentials: 'include',
-            headers,
-          }
-        );
-        const ct = res.headers.get('content-type') || '';
-        if (!ct.includes('application/json')) {
-          setAuthError('تسجيل الدخول وربط الحساب مع GitHub يتطلب تشغيل المتجر عبر خادم الاستضافة النشط.');
-          return;
-        }
-        const data = (await res.json()) as {
-          configured?: boolean;
-          url?: string;
-          callbackUrl?: string;
-          error?: string;
-        };
-        if (!res.ok || !data.configured || !data.url) {
-          const cbHint = data.callbackUrl ? ` (Callback: ${data.callbackUrl})` : '';
-          setAuthError((data.error || 'إعدادات GitHub OAuth غير مكتملة على الخادم.') + cbHint);
-          return;
-        }
-
-        const authWindow = window.open(
-          data.url,
-          'github_oauth_popup',
-          'width=600,height=700,menubar=no,toolbar=no,status=no'
-        );
-        if (!authWindow) {
-          setAuthError('حظر المتصفح النافذة المنبثقة لربط GitHub؛ يرجى السماح بالنوافذ المنبثقة لهذه الصفحة.');
-        }
-      } catch {
-        setAuthError('تعذر الاتصال بالخادم لبدء المصادقة عبر GitHub.');
-      }
-    },
-    [getAuthToken]
-  );
-
-  const handleUnlinkGitHub = useCallback(async () => {
-    setAuthError(null);
-    try {
-      const token = await getAuthToken();
-      const headers: Record<string, string> = {
-        'X-Requested-With': 'OmranPlayStore',
-      };
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(resolveStorePath('api/auth/github/unlink'), {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-      });
-      const ct = res.headers.get('content-type') || '';
-      if (!ct.includes('application/json')) {
-        setAuthError('تعذر فك ربط GitHub على هذا النطاق.');
-        return;
-      }
-      const data = (await res.json()) as {
-        user?: DeveloperSessionUser;
-        error?: string;
-      };
-      if (!res.ok) {
-        setAuthError(data.error || 'تعذر فك ربط حساب GitHub.');
-        return;
-      }
-      if (data.user) {
-        setCurrentUser({
-          ...data.user,
-          isAdmin: isAdminUser(data.user),
-        });
-      }
-    } catch {
-      setAuthError('حدث خطأ أثناء محاولة فك ربط GitHub.');
-    }
-  }, [getAuthToken]);
-
   const autoSyncedIdsRef = useRef<Set<string>>(new Set());
 
   const sortCatalogApps = useCallback(
@@ -1171,8 +1032,6 @@ export default function App() {
             authError={authError}
             onManualAuth={handleManualAuth}
             onGoogleSignIn={handleGoogleSignIn}
-            onGitHubAuth={handleGitHubAuth}
-            onUnlinkGitHub={handleUnlinkGitHub}
             onSignOut={handleSignOut}
             getAuthToken={getAuthToken}
             onBack={() => handleSelectTab('apps')}
@@ -1328,13 +1187,13 @@ export default function App() {
                   <div className="space-y-4">
                     <div className="flex flex-wrap items-center gap-4 text-xs text-[#5F6368] tabular-nums">
                       <span className="inline-flex items-center gap-1 font-semibold text-[#202124]">
-                        {featuredApp.averageRating.toFixed(1)}
+                        {Number(featuredApp.averageRating || 0).toFixed(1)}
                         <Star className="w-3.5 h-3.5 fill-[#01875F] text-[#01875F]" />
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>{formatInstalls(featuredApp.downloads)} تثبيت</span>
+                      <span>{formatInstalls(Number(featuredApp.downloads || 0))} تثبيت</span>
                       <span aria-hidden="true">·</span>
-                      <span dir="ltr">{featuredApp.sizeMB.toFixed(1)} MB</span>
+                      <span dir="ltr">{Number(featuredApp.sizeMB || 1).toFixed(1)} MB</span>
                       <span aria-hidden="true">·</span>
                       <span>{featuredApp.category}</span>
                     </div>
@@ -1537,13 +1396,13 @@ export default function App() {
                               </div>
                               <div className="flex items-center gap-2 text-xs text-[#5F6368] tabular-nums pt-0.5">
                                 <span className="inline-flex items-center gap-0.5 font-semibold text-[#202124]">
-                                  {app.averageRating > 0 ? app.averageRating.toFixed(1) : 'جديد'}
+                                  {Number(app.averageRating || 0) > 0 ? Number(app.averageRating || 0).toFixed(1) : 'جديد'}
                                   <Star className="w-3 h-3 fill-[#01875F] text-[#01875F]" />
                                 </span>
                                 <span aria-hidden="true">·</span>
-                                <span dir="ltr">{app.sizeMB.toFixed(1)} MB</span>
+                                <span dir="ltr">{Number(app.sizeMB || 1).toFixed(1)} MB</span>
                                 <span aria-hidden="true">·</span>
-                                <span dir="ltr">{formatInstalls(app.downloads)}</span>
+                                <span dir="ltr">{formatInstalls(Number(app.downloads || 0))}</span>
                               </div>
                             </div>
                           </div>

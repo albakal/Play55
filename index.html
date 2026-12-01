@@ -5,7 +5,8 @@
     <script>
       (function () {
         if (document.querySelector('meta[name="omran-ssr"]')) return;
-        var p = window.location.pathname;
+        var p = window.location.pathname || '/';
+        var host = window.location.hostname || '';
         var appM = /^(.*)\/(?:apps|app)\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(p);
         if (appM) {
           var base = (appM[1] || '') + '/';
@@ -16,6 +17,17 @@
         if (sM) {
           var sBase = (sM[1] || '') + '/';
           window.location.replace(sBase + '?s=' + encodeURIComponent(sM[2]) + window.location.hash);
+          return;
+        }
+        if (/\.github\.io$/i.test(host)) {
+          var repoMatch = /^\/([^/]+)(?:\/(.*))?$/.exec(p);
+          if (repoMatch && repoMatch[1]) {
+            var expectedBase = '/' + repoMatch[1] + '/';
+            var sub = repoMatch[2] || '';
+            if (p !== expectedBase && sub !== 'index.html') {
+              window.location.replace(expectedBase + window.location.search + window.location.hash);
+            }
+          }
         }
       })();
     </script>
@@ -37,6 +49,48 @@
   </head>
   <body class="bg-white text-[#202124] antialiased selection:bg-[#01875F]/15 selection:text-[#01875F]">
     <div id="root"></div>
+    <noscript>
+      <div style="font-family:system-ui,sans-serif;padding:32px;text-align:center;direction:rtl;">
+        <h2 style="margin-bottom:8px;">يتطلب Omran play store تفعيل JavaScript</h2>
+        <p style="color:#5F6368;">يرجى تفعيل JavaScript في المتصفح ثم إعادة تحميل الصفحة.</p>
+      </div>
+    </noscript>
+    <script>
+      (function () {
+        function showBootFallback() {
+          if (window.__OMRAN_MOUNTED__) return;
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+          var wrap = document.createElement('div');
+          wrap.setAttribute('dir', 'rtl');
+          wrap.style.cssText = 'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#F8F9FA;font-family:system-ui,-apple-system,sans-serif;';
+          var card = document.createElement('div');
+          card.style.cssText = 'max-width:420px;width:100%;background:#FFFFFF;border:1px solid #E8EAED;border-radius:20px;padding:24px;text-align:center;';
+          var title = document.createElement('h2');
+          title.textContent = 'تعذر تحميل واجهة Omran play store';
+          title.style.cssText = 'margin:0 0 8px;font-size:18px;font-weight:700;color:#202124;';
+          var desc = document.createElement('p');
+          desc.textContent = 'تحقق من اتصال الإنترنت أو أعد تحميل الصفحة. إذا استمرت المشكلة على GitHub Pages فتأكد من ضبط مصدر النشر على GitHub Actions.';
+          desc.style.cssText = 'margin:0 0 18px;font-size:13px;line-height:1.7;color:#5F6368;';
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'إعادة تحميل الصفحة';
+          btn.style.cssText = 'padding:10px 20px;border:0;border-radius:12px;background:#01875F;color:#FFFFFF;font-size:13px;font-weight:600;cursor:pointer;';
+          btn.onclick = function () { window.location.reload(); };
+          card.appendChild(title);
+          card.appendChild(desc);
+          card.appendChild(btn);
+          wrap.appendChild(card);
+          root.appendChild(wrap);
+        }
+        window.addEventListener('error', function () {
+          if (!window.__OMRAN_MOUNTED__) {
+            window.setTimeout(showBootFallback, 300);
+          }
+        }, true);
+        window.setTimeout(showBootFallback, 6000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
