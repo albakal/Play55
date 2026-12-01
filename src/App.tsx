@@ -1586,6 +1586,11 @@ export default function App() {
       {activeInstallApp && (
         <DirectInstallModal
           app={activeInstallApp}
+          canEditApp={Boolean(
+            currentUser &&
+              (activeInstallApp.ownerUid === currentUser.uid || isAdminUser(currentUser))
+          )}
+          onEditApp={handleStartEdit}
           onClose={() => setActiveInstallApp(null)}
           onDownloadsChanged={handleInstallDownloadsChanged}
         />

@@ -684,7 +684,7 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 150 * 1024 * 1024, // 150 MB max APK
+    fileSize: 250 * 1024 * 1024, // 250 MB max APK
     files: 12,
   },
 });
@@ -763,8 +763,8 @@ async function startServer() {
   app.use('/media', express.static(path.join(ROOT_DIR, 'public/media'), { maxAge: '7d' }));
 
   // Health check for full-stack runtime detection
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, mode: 'fullstack' });
+  app.get('/api/health', (req, res) => {
+    res.json({ ok: true, mode: 'fullstack', origin: resolveRequestAppOrigin(req) });
   });
 
   // Manual Developer Auth: Register
@@ -1948,20 +1948,36 @@ async function startServer() {
     }
 
     if (safeExternalUrl) {
+      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      let pointsToSelf = false;
       try {
-        const streamed = await streamExternalApkSafely(
-          safeExternalUrl,
-          req,
-          res,
-          downloadFilename,
-          dispositionMode
-        );
-        if (streamed) return;
-      } catch (err) {
-        console.warn('External APK stream fallback error:', err);
+        const parsedExt = new URL(safeExternalUrl);
+        pointsToSelf =
+          parsedExt.host.toLowerCase() === reqHost &&
+          parsedExt.pathname.includes(`/apps/${encodeURIComponent(found.id)}/download.apk`);
+      } catch {
+        pointsToSelf = false;
       }
-      res.status(502).json({ error: 'تعذر جلب ملف APK من رابط الاستضافة الخارجية حالياً' });
-      return;
+
+      if (!pointsToSelf) {
+        try {
+          const streamed = await streamExternalApkSafely(
+            safeExternalUrl,
+            req,
+            res,
+            downloadFilename,
+            dispositionMode
+          );
+          if (streamed) return;
+        } catch (err) {
+          console.warn('External APK stream fallback error:', err);
+        }
+        res.status(502).json({ error: 'تعذر جلب ملف APK من رابط الاستضافة الخارجية حالياً' });
+        return;
+      }
     }
 
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
@@ -2202,6 +2218,54 @@ async function startServer() {
           .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       : [];
     res.json({ shortLink, app: foundApp, reviews: appReviews });
+  });
+
+  // Public HTTPS URL shortener proxy (SSRF-safe, preserves #p55z hash fragments)
+  app.post('/api/shorten', async (req, res) => {
+    const body = req.body as { url?: unknown };
+    const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 2048) {
+      res.status(400).json({ error: 'يرجى إرسال رابط HTTPS صالح للتقصير' });
+      return;
+    }
+    try {
+      const safeTarget = await assertPublicHttpsUrlSafe(rawUrl);
+      if (safeTarget.length <= 78 && !safeTarget.includes('#p55')) {
+        res.json({ shortUrl: safeTarget, provider: 'already-short' });
+        return;
+      }
+      try {
+        const isgdRes = await fetch(
+          `https://is.gd/create.php?format=json&url=${encodeURIComponent(safeTarget)}`,
+          { signal: AbortSignal.timeout(5500) }
+        );
+        if (isgdRes.ok) {
+          const data = (await isgdRes.json()) as { shorturl?: string };
+          if (typeof data.shorturl === 'string' && data.shorturl.startsWith('https://is.gd/')) {
+            res.json({ shortUrl: data.shorturl.trim(), provider: 'is.gd' });
+            return;
+          }
+        }
+      } catch {
+        // Fallback to da.gd
+      }
+      const dagdRes = await fetch(
+        `https://da.gd/s?url=${encodeURIComponent(safeTarget)}`,
+        { signal: AbortSignal.timeout(5500) }
+      );
+      if (dagdRes.ok) {
+        const shortText = (await dagdRes.text()).trim();
+        if (shortText.startsWith('https://da.gd/')) {
+          res.json({ shortUrl: shortText, provider: 'da.gd' });
+          return;
+        }
+      }
+      res.status(502).json({ error: 'خدمة تقصير الروابط غير متاحة مؤقتاً' });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'الرابط غير صالح للتقصير',
+      });
+    }
   });
 
   async function sendShareImageForRef(
@@ -2466,7 +2530,7 @@ async function startServer() {
         const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
         const message =
           err.code === 'LIMIT_FILE_SIZE'
-            ? 'حجم الملف يتجاوز الحد الأقصى المسموح به (150 MB)'
+            ? 'حجم الملف يتجاوز الحد الأقصى المسموح به (250 MB)'
             : 'خطأ في معالجة الملفات المرفوعة، يرجى المحاولة مجدداً';
         res.status(status).json({ error: message });
         return;

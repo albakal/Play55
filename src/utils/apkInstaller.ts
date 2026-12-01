@@ -1,4 +1,5 @@
 import type { StoreApp } from '../types.ts';
+import { cloudGetAppDetail } from '../firebase.ts';
 import {
   localBuildOrFetchApkBlob,
   localHasStoredApkBlob,
@@ -24,6 +25,7 @@ export interface InstallProgressState {
   downloadedBytes: number;
   totalBytes: number;
   error?: string;
+  errorCode?: 'missing_remote_apk' | 'corrupted_apk' | 'network_error';
 }
 
 export interface ApkVerificationInfo {
@@ -142,22 +144,33 @@ export function launchAndroidPackageInstaller(
   }
 
   if (isAndroidDevice()) {
-    if (artifact.intentUrl) {
-      window.location.href = artifact.intentUrl;
-      return 'intent';
-    }
     if (artifact.directHttpsUrl) {
-      window.location.href = artifact.directHttpsUrl;
+      try {
+        const link = document.createElement('a');
+        link.href = artifact.directHttpsUrl;
+        link.setAttribute('download', artifact.filename);
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } catch {
+        window.location.assign(artifact.directHttpsUrl);
+      }
       return 'inline';
     }
     if (artifact.blobUrl) {
       const link = document.createElement('a');
       link.href = artifact.blobUrl;
+      link.setAttribute('download', artifact.filename);
       link.rel = 'noopener';
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       return 'blob';
+    }
+    if (artifact.intentUrl) {
+      window.location.href = artifact.intentUrl;
+      return 'intent';
     }
   }
 
@@ -353,9 +366,26 @@ export async function prepareApkForInstall(
     backendOnline = false;
   }
 
+  let resolvedExternalUrl = safeExternalUrl;
+
   if (!backendOnline) {
     const hasLocalBlob = await localHasStoredApkBlob(app.id);
-    if (!hasLocalBlob && safeExternalUrl) {
+    if (!hasLocalBlob && !resolvedExternalUrl) {
+      try {
+        const cloudLookup = await Promise.race([
+          cloudGetAppDetail(app.id).catch(() => null),
+          new Promise<null>((resolve) => globalThis.setTimeout(() => resolve(null), 4500)),
+        ]);
+        const freshExt = sanitizePublicHttpsApkUrl(cloudLookup?.app?.externalApkUrl);
+        if (freshExt) {
+          resolvedExternalUrl = freshExt;
+        }
+      } catch {
+        // Ignore cloud lookup fallback failure
+      }
+    }
+
+    if (!hasLocalBlob && resolvedExternalUrl) {
       apkCheckInfo = {
         isBinaryManifest: Boolean(app.isBinaryManifest),
         isSignedApk: Boolean(app.isSignedApk),
@@ -364,7 +394,7 @@ export async function prepareApkForInstall(
         sha256: resolvedSha256,
         hostedOnStore: false,
         hostedOnExternal: true,
-        externalApkUrl: safeExternalUrl,
+        externalApkUrl: resolvedExternalUrl,
         viaBlob: false,
       };
       verified = true;
@@ -375,8 +405,9 @@ export async function prepareApkForInstall(
         percent: 0,
         downloadedBytes: 0,
         totalBytes: 0,
+        errorCode: 'missing_remote_apk',
         error:
-          'حزمة APK محفوظة على خادم الاستضافة الكامل للمتجر؛ يرجى فتح التطبيق عبر نطاق الخادم المباشر للبدء بالتثبيت.',
+          'حزمة APK لهذا التطبيق مخزنة محلياً على جهاز المطور فقط ولم تُربط بعد برابط استضافة عام (مثل GitHub Releases). اطلب من المطور ربط ملف APK من لوحة التحكم ثم أعد المحاولة.',
       });
       return null;
     } else {
@@ -388,6 +419,7 @@ export async function prepareApkForInstall(
           percent: 0,
           downloadedBytes: 0,
           totalBytes: 0,
+          errorCode: 'corrupted_apk',
           error: 'ملف APK تالف أو غير مكتمل، يرجى من المطور إعادة رفع حزمة صالحة.',
         });
         return null;
@@ -400,7 +432,7 @@ export async function prepareApkForInstall(
         signerCertSha256: app.signerCertSha256 || null,
         sha256: resolvedSha256,
         hostedOnStore: false,
-        externalApkUrl: safeExternalUrl,
+        externalApkUrl: resolvedExternalUrl,
         viaBlob: true,
       };
       verified = true;
@@ -478,8 +510,8 @@ export async function prepareApkForInstall(
         return null;
       }
     }
-  } else if (apkCheckInfo.hostedOnExternal && (apkCheckInfo.externalApkUrl || safeExternalUrl)) {
-    const extUrl = apkCheckInfo.externalApkUrl || safeExternalUrl!;
+  } else if (apkCheckInfo.hostedOnExternal && (apkCheckInfo.externalApkUrl || resolvedExternalUrl)) {
+    const extUrl = apkCheckInfo.externalApkUrl || resolvedExternalUrl!;
     directHttpsUrl =
       backendOnline && !isGitHubReleaseApkUrl(extUrl)
         ? typeof window !== 'undefined'

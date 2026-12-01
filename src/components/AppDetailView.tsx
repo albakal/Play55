@@ -42,6 +42,7 @@ import {
   isGloballyHostedShareTarget,
   resolveStorePath,
 } from '../utils/shareLink.ts';
+import { isAlreadyShortUrl, shortenShareUrl } from '../utils/urlShortener.ts';
 import { shareShortLinkWithAppImage } from '../utils/shareWithImage.ts';
 import { AppIcon } from './AppIcon.tsx';
 import { StarRating } from './StarRating.tsx';
@@ -96,6 +97,8 @@ export function AppDetailView({
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedShare, setCopiedShare] = useState(false);
   const [copiedCanonical, setCopiedCanonical] = useState(false);
+  const [shorteningLink, setShorteningLink] = useState(false);
+  const [shortenedFeedback, setShortenedFeedback] = useState<string | null>(null);
   const [shareImageStatus, setShareImageStatus] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [brokenShots, setBrokenShots] = useState<Record<string, boolean>>({});
@@ -123,13 +126,20 @@ export function AppDetailView({
     const opts = { preferPathShortLink: serverOnline, serverOnline };
     setCanonicalAppUrl(buildCanonicalAppPageUrl(app, opts));
     setShortAppUrl(buildPermanentAppShareUrl(app, opts));
+    setShortenedFeedback(null);
     void Promise.all([
       buildCompressedCanonicalAppUrl(app, opts),
       buildCompressedShortShareUrl(app, opts),
-    ]).then(([compressedCanonical, compressedShort]) => {
+    ]).then(async ([compressedCanonical, compressedShort]) => {
       if (!active) return;
       setCanonicalAppUrl(compressedCanonical);
       setShortAppUrl(compressedShort);
+      if (!isAlreadyShortUrl(compressedShort)) {
+        const shortened = await shortenShareUrl(compressedShort, { serverOnline });
+        if (active && shortened.shortened) {
+          setShortAppUrl(shortened.shortUrl);
+        }
+      }
     });
     return () => {
       active = false;
@@ -219,13 +229,27 @@ export function AppDetailView({
     }
   };
 
+  const resolveShortestShareLink = async (forceRefresh = false): Promise<string> => {
+    if (!forceRefresh && isAlreadyShortUrl(shortAppUrl)) {
+      return shortAppUrl;
+    }
+    const baseShort = await buildCompressedShortShareUrl(app, {
+      preferPathShortLink: serverOnline,
+      serverOnline,
+    });
+    if (isAlreadyShortUrl(baseShort)) {
+      setShortAppUrl(baseShort);
+      return baseShort;
+    }
+    const res = await shortenShareUrl(baseShort, { serverOnline, forceRefresh });
+    setShortAppUrl(res.shortUrl);
+    return res.shortUrl;
+  };
+
   const handleCopyShortUrl = async () => {
     try {
-      const liveShort = await buildCompressedShortShareUrl(app, {
-        preferPathShortLink: serverOnline,
-        serverOnline,
-      });
-      await navigator.clipboard.writeText(liveShort || shortAppUrl);
+      const liveShort = await resolveShortestShareLink(false);
+      await navigator.clipboard.writeText(liveShort);
       setCopiedShare(true);
       window.setTimeout(() => setCopiedShare(false), 2500);
     } catch {
@@ -233,14 +257,28 @@ export function AppDetailView({
     }
   };
 
+  const handleShortenAndCopyUrl = async () => {
+    setShorteningLink(true);
+    setShortenedFeedback(null);
+    try {
+      const finalShort = await resolveShortestShareLink(true);
+      await navigator.clipboard.writeText(finalShort).catch(() => {});
+      setShortenedFeedback(
+        isAlreadyShortUrl(finalShort)
+          ? 'تم تقصير الرابط ونسخه بنجاح'
+          : 'تم تجهيز ونسخ الرابط المختصر'
+      );
+      window.setTimeout(() => setShortenedFeedback(null), 3000);
+    } finally {
+      setShorteningLink(false);
+    }
+  };
+
   const handleShareWithImage = async () => {
     setShareImageStatus(null);
     try {
-      const liveShort = await buildCompressedShortShareUrl(app, {
-        preferPathShortLink: serverOnline,
-        serverOnline,
-      });
-      const outcome = await shareShortLinkWithAppImage(app, liveShort || shortAppUrl);
+      const liveShort = await resolveShortestShareLink(false);
+      const outcome = await shareShortLinkWithAppImage(app, liveShort);
       if (outcome === 'shared-with-image') {
         setShareImageStatus('تمت مشاركة الرابط القصير مع صورة التطبيق');
       } else if (outcome === 'shared-link') {
@@ -636,10 +674,23 @@ export function AppDetailView({
             </button>
             <button
               type="button"
+              disabled={shorteningLink}
+              onClick={() => void handleShortenAndCopyUrl()}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0B57D0] bg-[#E8F0FE] border border-[#0B57D0]/20 hover:bg-[#D2E3FC] disabled:opacity-60 rounded-xl transition-colors"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>
+                {shorteningLink
+                  ? 'جارٍ التقصير...'
+                  : shortenedFeedback || 'تقصير الرابط'}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={handleCopyShortUrl}
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#202124] bg-white border border-[#DADCE0] hover:bg-[#F1F3F4] rounded-xl transition-colors"
             >
-              <Link2 className="w-3.5 h-3.5 text-[#0B57D0]" />
+              <Copy className="w-3.5 h-3.5 text-[#0B57D0]" />
               <span>{copiedShare ? 'تم نسخ القصير' : 'نسخ القصير'}</span>
             </button>
             <button

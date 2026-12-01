@@ -60,6 +60,14 @@ import {
   buildPermanentAppShareUrl,
   resolveStorePath,
 } from '../utils/shareLink.ts';
+import { isAlreadyShortUrl, shortenShareUrl } from '../utils/urlShortener.ts';
+import {
+  clearSavedGithubToken,
+  getSavedGithubToken,
+  saveGithubToken,
+  uploadApkFileToGithubReleaseClient,
+  verifyGithubTokenClient,
+} from '../utils/githubClient.ts';
 import { shareShortLinkWithAppImage } from '../utils/shareWithImage.ts';
 import { isGitHubReleaseApkUrl, sanitizePublicHttpsApkUrl } from '../utils/urlValidation.ts';
 import { AppIcon } from './AppIcon.tsx';
@@ -74,7 +82,7 @@ interface GithubStatusPayload {
   oauthConfigured: boolean;
   patConfigured: boolean;
   connected: boolean;
-  mode: 'oauth' | 'env-pat' | 'none';
+  mode: 'oauth' | 'env-pat' | 'client-pat' | 'none';
   targetEmailHint: string;
   defaultRepo: string;
   profile: {
@@ -201,8 +209,12 @@ export function UploadStudioView({
   const [autoUploadToGithub, setAutoUploadToGithub] = useState(true);
   const [githubLoading, setGithubLoading] = useState(false);
   const [githubUploadingApk, setGithubUploadingApk] = useState(false);
+  const [githubUploadProgress, setGithubUploadProgress] = useState(0);
   const [githubMessage, setGithubMessage] = useState<string | null>(null);
   const [githubError, setGithubError] = useState<string | null>(null);
+  const [showGithubPatForm, setShowGithubPatForm] = useState(false);
+  const [githubPatInput, setGithubPatInput] = useState('');
+  const [allowLocalOnlySave, setAllowLocalOnlySave] = useState(false);
 
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -214,36 +226,79 @@ export function UploadStudioView({
     isUpdate: boolean;
     cloudSyncWarning?: string;
   } | null>(null);
+  const [shorteningBanner, setShorteningBanner] = useState(false);
+  const [shorteningDashboardId, setShorteningDashboardId] = useState<string | null>(null);
+  const [shortenedUrlsByApp, setShortenedUrlsByApp] = useState<Record<string, string>>({});
   const [copiedAppId, setCopiedAppId] = useState<string | null>(null);
   const [copiedCanonicalId, setCopiedCanonicalId] = useState<string | null>(null);
   const [expandedVersionsId, setExpandedVersionsId] = useState<string | null>(null);
   const [sharedStatus, setSharedStatus] = useState<{ id: string; text: string } | null>(null);
 
   const loadGithubStatus = async () => {
-    if (!user || !serverOnline) return;
-    try {
-      const token = await getAuthToken();
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(resolveStorePath('api/github/status'), {
-        credentials: 'include',
-        headers,
-      });
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as GithubStatusPayload;
-        setGithubStatus(data);
-        if (data.defaultRepo) {
-          setGithubRepo((prev) => prev || data.defaultRepo);
+    if (!user) return;
+    if (serverOnline) {
+      try {
+        const token = await getAuthToken();
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(resolveStorePath('api/github/status'), {
+          credentials: 'include',
+          headers,
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = (await res.json()) as GithubStatusPayload;
+          if (data.connected) {
+            setGithubStatus(data);
+            if (data.defaultRepo) {
+              setGithubRepo((prev) => prev || data.defaultRepo);
+            }
+            return;
+          }
+          setGithubStatus(data);
+          if (data.defaultRepo) {
+            setGithubRepo((prev) => prev || data.defaultRepo);
+          }
         }
+      } catch {
+        // Static mode or offline server
       }
-    } catch {
-      // Static mode or offline server
+    }
+
+    const savedPat = getSavedGithubToken();
+    if (savedPat) {
+      try {
+        const profile = await verifyGithubTokenClient(savedPat);
+        setGithubStatus({
+          oauthConfigured: false,
+          patConfigured: true,
+          connected: true,
+          mode: 'client-pat',
+          targetEmailHint: 'omranyehya210@gmail.com',
+          defaultRepo: 'albakal/Play55',
+          profile,
+        });
+        return;
+      } catch {
+        clearSavedGithubToken();
+      }
+    }
+
+    if (!serverOnline) {
+      setGithubStatus({
+        oauthConfigured: false,
+        patConfigured: false,
+        connected: false,
+        mode: 'none',
+        targetEmailHint: 'omranyehya210@gmail.com',
+        defaultRepo: 'albakal/Play55',
+        profile: null,
+      });
     }
   };
 
   useEffect(() => {
-    if (user && serverOnline) {
+    if (user) {
       void loadGithubStatus();
     }
   }, [user?.uid, serverOnline]);
@@ -322,12 +377,24 @@ export function UploadStudioView({
     });
   };
 
-  const resolveShortUrlForApp = async (targetApp: StoreApp): Promise<string> => {
+  const resolveShortUrlForApp = async (targetApp: StoreApp, autoShorten = true): Promise<string> => {
+    const cachedShort = shortenedUrlsByApp[targetApp.id];
+    if (cachedShort && isAlreadyShortUrl(cachedShort)) {
+      return cachedShort;
+    }
     const isPathHost = Boolean(serverOnline && (targetApp.serverSynced || targetApp.syncedToCloud));
-    return buildCompressedShortShareUrl(targetApp, {
+    const baseShort = await buildCompressedShortShareUrl(targetApp, {
       preferPathShortLink: isPathHost,
       serverOnline,
     });
+    if (!autoShorten || isAlreadyShortUrl(baseShort)) {
+      return baseShort;
+    }
+    const shortened = await shortenShareUrl(baseShort, { serverOnline });
+    if (shortened.shortened) {
+      setShortenedUrlsByApp((prev) => ({ ...prev, [targetApp.id]: shortened.shortUrl }));
+    }
+    return shortened.shortUrl;
   };
 
   const handleCopyCanonicalLink = async (targetApp: StoreApp, explicitCanonical?: string) => {
@@ -345,7 +412,7 @@ export function UploadStudioView({
 
   const handleCopyAppLink = async (targetApp: StoreApp) => {
     try {
-      const shortUrl = await resolveShortUrlForApp(targetApp);
+      const shortUrl = await resolveShortUrlForApp(targetApp, true);
       await navigator.clipboard.writeText(shortUrl);
       setCopiedAppId(targetApp.id);
       window.setTimeout(() => {
@@ -356,9 +423,49 @@ export function UploadStudioView({
     }
   };
 
+  const handleShortenDashboardLink = async (targetApp: StoreApp) => {
+    setShorteningDashboardId(targetApp.id);
+    try {
+      const baseShort = await resolveShortUrlForApp(targetApp, false);
+      const res = await shortenShareUrl(baseShort, { serverOnline, forceRefresh: true });
+      setShortenedUrlsByApp((prev) => ({ ...prev, [targetApp.id]: res.shortUrl }));
+      await navigator.clipboard.writeText(res.shortUrl).catch(() => {});
+      setCopiedAppId(targetApp.id);
+      window.setTimeout(() => {
+        setCopiedAppId((prev) => (prev === targetApp.id ? null : prev));
+      }, 2500);
+    } finally {
+      setShorteningDashboardId((prev) => (prev === targetApp.id ? null : prev));
+    }
+  };
+
+  const handleShortenBannerUrl = async () => {
+    if (!lastSavedBanner) return;
+    setShorteningBanner(true);
+    try {
+      const targetUrl = isAlreadyShortUrl(lastSavedBanner.shareUrl)
+        ? lastSavedBanner.shareUrl
+        : (
+            await shortenShareUrl(lastSavedBanner.shareUrl, {
+              serverOnline,
+              forceRefresh: true,
+            })
+          ).shortUrl;
+      setLastSavedBanner((prev) => (prev ? { ...prev, shareUrl: targetUrl } : prev));
+      setShortenedUrlsByApp((prev) => ({ ...prev, [lastSavedBanner.app.id]: targetUrl }));
+      await navigator.clipboard.writeText(targetUrl).catch(() => {});
+      setCopiedAppId(lastSavedBanner.app.id);
+      window.setTimeout(() => {
+        setCopiedAppId((prev) => (prev === lastSavedBanner.app.id ? null : prev));
+      }, 2500);
+    } finally {
+      setShorteningBanner(false);
+    }
+  };
+
   const handleShareAppWithImage = async (targetApp: StoreApp, explicitUrl?: string) => {
     try {
-      const urlToShare = explicitUrl || (await resolveShortUrlForApp(targetApp));
+      const urlToShare = explicitUrl || (await resolveShortUrlForApp(targetApp, true));
       const outcome = await shareShortLinkWithAppImage(targetApp, urlToShare);
       const message =
         outcome === 'shared-with-image'
@@ -402,10 +509,8 @@ export function UploadStudioView({
   const handleConnectGithub = async () => {
     setGithubError(null);
     setGithubMessage(null);
-    if (!serverOnline) {
-      setGithubError(
-        'ربط GitHub المباشر عبر OAuth يتطلب تشغيل خادم المتجر الكامل، أو يمكنك وضع رابط ملف APK من GitHub Releases مباشرة في خانة الاستضافة الخارجية أدناه.'
-      );
+    if (!serverOnline || !githubStatus?.oauthConfigured) {
+      setShowGithubPatForm((prev) => !prev);
       return;
     }
     setGithubLoading(true);
@@ -419,17 +524,53 @@ export function UploadStudioView({
       );
       const data = (await res.json()) as { url?: string; error?: string };
       if (!res.ok || !data.url) {
+        setShowGithubPatForm(true);
         setGithubError(
-          data.error || 'تعذر بدء ربط حساب GitHub؛ تأكد من ضبط بيانات تطبيق GitHub OAuth في الخادم.'
+          data.error || 'تعذر بدء ربط GitHub عبر OAuth؛ يمكنك ربط الحساب مباشرة باستخدام رمز GitHub Token أدناه.'
         );
         return;
       }
       const popup = window.open(data.url, 'omran_github_oauth', 'width=620,height=720');
       if (!popup) {
-        setGithubError('يرجى السماح بفتح النوافذ المنبثقة لإتمام ربط حساب GitHub.');
+        setShowGithubPatForm(true);
+        setGithubError('يرجى السماح بفتح النوافذ المنبثقة أو استخدام الربط السريع برمز GitHub Token.');
       }
     } catch {
-      setGithubError('تعذر الاتصال بالخادم لبدء ربط GitHub.');
+      setShowGithubPatForm(true);
+      setGithubError('تعذر الاتصال بخادم OAuth؛ يمكنك الربط مباشرة عبر رمز GitHub Token.');
+    } finally {
+      setGithubLoading(false);
+    }
+  };
+
+  const handleConnectGithubWithPat = async () => {
+    const clean = githubPatInput.trim();
+    if (!clean) {
+      setGithubError('يرجى لصق رمز GitHub Token (PAT) ثم الضغط على تأكيد الربط.');
+      return;
+    }
+    setGithubError(null);
+    setGithubMessage(null);
+    setGithubLoading(true);
+    try {
+      const profile = await verifyGithubTokenClient(clean);
+      saveGithubToken(clean);
+      setGithubStatus({
+        oauthConfigured: Boolean(githubStatus?.oauthConfigured),
+        patConfigured: true,
+        connected: true,
+        mode: 'client-pat',
+        targetEmailHint: 'omranyehya210@gmail.com',
+        defaultRepo: 'albakal/Play55',
+        profile,
+      });
+      setGithubPatInput('');
+      setShowGithubPatForm(false);
+      setGithubMessage(
+        `تم ربط حساب GitHub (@${profile.login}) بنجاح — سيتم رفع ملفات APK مباشرة إلى GitHub Releases من أي متصفح.`
+      );
+    } catch (err) {
+      setGithubError(err instanceof Error ? err.message : 'تعذر التحقق من رمز GitHub.');
     } finally {
       setGithubLoading(false);
     }
@@ -437,15 +578,18 @@ export function UploadStudioView({
 
   const handleDisconnectGithub = async () => {
     setGithubLoading(true);
+    clearSavedGithubToken();
     try {
-      const token = await getAuthToken();
-      const headers: Record<string, string> = { 'X-Requested-With': 'OmranPlayStore' };
-      if (token) headers.Authorization = `Bearer ${token}`;
-      await fetch(resolveStorePath('api/github/logout'), {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-      });
+      if (serverOnline) {
+        const token = await getAuthToken();
+        const headers: Record<string, string> = { 'X-Requested-With': 'OmranPlayStore' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        await fetch(resolveStorePath('api/github/logout'), {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+        });
+      }
       setGithubMessage('تم فصل ربط حساب GitHub.');
       await loadGithubStatus();
     } catch {
@@ -461,7 +605,43 @@ export function UploadStudioView({
   ): Promise<{ assetDownloadUrl: string; releaseUrl: string; sizeMB: number; sha256: string } | null> => {
     setGithubError(null);
     setGithubUploadingApk(true);
+    setGithubUploadProgress(5);
     try {
+      const clientPat = getSavedGithubToken();
+      if (clientPat && (githubStatus?.mode === 'client-pat' || !serverOnline)) {
+        const cleanPkg = (
+          packageName.trim() ||
+          extracted?.packageName ||
+          editingApp?.packageName ||
+          'com.app.android'
+        ).replace(/[^a-zA-Z0-9._-]+/g, '-');
+        const cleanVer = (
+          versionName.trim() ||
+          extracted?.versionName ||
+          editingApp?.versionName ||
+          '1.0.0'
+        ).replace(/[^a-zA-Z0-9._-]+/g, '-');
+        const res = await uploadApkFileToGithubReleaseClient({
+          token: clientPat,
+          repo: githubRepo.trim() || 'albakal/Play55',
+          tagName: `${cleanPkg}-v${cleanVer}`,
+          releaseName: `${(name.trim() || extracted?.appLabel || cleanPkg).trim()} v${cleanVer}`,
+          notes: whatsNew.trim() || `تم النشر عبر ${STORE_NAME}`,
+          assetFilename: `${cleanPkg}-v${cleanVer}.apk`,
+          apkFile: fileToUpload,
+          onProgress: (pct) => setGithubUploadProgress(pct),
+        });
+        setExternalApkUrl(res.assetDownloadUrl);
+        setClearExternalApkUrl(false);
+        setGithubMessage('تم رفع حزمة APK إلى GitHub Releases بنجاح وتعبئة الرابط المباشر.');
+        return {
+          assetDownloadUrl: res.assetDownloadUrl,
+          releaseUrl: res.releaseUrl,
+          sizeMB: res.sizeMB,
+          sha256: extracted?.apkSha256 || '',
+        };
+      }
+
       const ghForm = new FormData();
       ghForm.append('apk', fileToUpload);
       ghForm.append('repo', githubRepo.trim() || githubStatus?.defaultRepo || 'albakal/Play55');
@@ -502,18 +682,23 @@ export function UploadStudioView({
       }
       setExternalApkUrl(payload.assetDownloadUrl);
       setClearExternalApkUrl(false);
-      setGithubMessage(`تم رفع الحزمة على GitHub Releases بنجاح وتعبئة الرابط المباشر.`);
+      setGithubMessage('تم رفع الحزمة على GitHub Releases بنجاح وتعبئة الرابط المباشر.');
       return {
         assetDownloadUrl: payload.assetDownloadUrl,
         releaseUrl: payload.releaseUrl || '',
         sizeMB: payload.sizeMB || 1,
         sha256: payload.sha256 || '',
       };
-    } catch {
-      setGithubError('تعذر الاتصال بالخادم أثناء رفع الملف إلى GitHub Releases.');
+    } catch (err) {
+      setGithubError(
+        err instanceof Error
+          ? err.message
+          : 'تعذر الاتصال أثناء رفع الملف إلى GitHub Releases.'
+      );
       return null;
     } finally {
       setGithubUploadingApk(false);
+      setGithubUploadProgress(0);
     }
   };
 
@@ -675,11 +860,26 @@ export function UploadStudioView({
     }
 
     let resolvedExternalUrl = safeExternalUrl || '';
-    if (apkFile && !resolvedExternalUrl && serverOnline && githubStatus?.connected && autoUploadToGithub) {
+    if (apkFile && !resolvedExternalUrl && githubStatus?.connected && autoUploadToGithub) {
       const ghUpload = await uploadApkToGithubNow(apkFile, idToken);
       if (ghUpload?.assetDownloadUrl) {
         resolvedExternalUrl = ghUpload.assetDownloadUrl;
       }
+    }
+
+    const effectiveExistingExternal =
+      isUpdate && !clearExternalApkUrl ? sanitizePublicHttpsApkUrl(editingApp?.externalApkUrl) : null;
+    if (
+      !serverOnline &&
+      apkFile &&
+      !resolvedExternalUrl &&
+      !effectiveExistingExternal &&
+      !allowLocalOnlySave
+    ) {
+      setError(
+        'للتثبيت المباشر على هواتف الزوار من GitHub Pages، اربط حساب GitHub أعلاه (للرفع التلقائي إلى Releases) أو الصق رابط استضافة خارجية (HTTPS) للحزمة — أو فعّل خيار الحفظ المحلي لهذا الجهاز فقط.'
+      );
+      return;
     }
 
     const parsedManualSize = Number(externalSizeMB);
@@ -795,18 +995,43 @@ export function UploadStudioView({
       let resolvedShortCode = savedApp.shortCode;
       let cloudSyncWarning: string | undefined;
 
-      const candidateIconUrl = preparedPortableIcon || savedApp.iconUrl;
+      // If hosted on a publicly reachable Express origin (not github.io, localhost, or session-gated ais-dev),
+      // attach the server's direct .apk download URL so static GitHub Pages visitors can also install directly.
+      if (
+        fromServer &&
+        !workingApp.externalApkUrl &&
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'https:'
+      ) {
+        const host = window.location.hostname.toLowerCase();
+        const isPublicExpressOrigin =
+          !host.endsWith('.github.io') &&
+          host !== 'localhost' &&
+          host !== '127.0.0.1' &&
+          !host.startsWith('ais-dev-');
+        if (isPublicExpressOrigin) {
+          workingApp.externalApkUrl = new URL(
+            resolveStorePath(`apps/${encodeURIComponent(workingApp.id)}/download.apk`),
+            window.location.origin
+          ).toString();
+        } else if (host.startsWith('ais-dev-') && savedApp.hasCustomApk) {
+          cloudSyncWarning =
+            'تنبيه: حزمة APK مخزنة داخل جلسة التطوير الخاصة بك. لتمكين التثبيت المباشر على الهواتف الأخرى من GitHub Pages، اربط حساب GitHub Releases أو أضف رابط استضافة HTTPS عام.';
+        }
+      }
+
+      const candidateIconUrl = preparedPortableIcon || workingApp.iconUrl;
       const candidateScreenshots =
         preparedPortableShots.length > 0
           ? preparedPortableShots
           : isUpdate && existingScreenshots.length !== (editingApp?.screenshots?.length || 0)
           ? existingScreenshots
-          : savedApp.screenshots;
+          : workingApp.screenshots;
 
       if (user.provider === 'google' && auth.currentUser?.emailVerified) {
         try {
           const cloudCandidate: StoreApp = {
-            ...savedApp,
+            ...workingApp,
             iconUrl: candidateIconUrl,
             screenshots: candidateScreenshots,
           };
@@ -829,27 +1054,29 @@ export function UploadStudioView({
           } else {
             syncedToCloud = false;
             cloudSyncWarning =
+              cloudSyncWarning ||
               'تم حفظ التطبيق محلياً، لكن تعذر توثيق الجلسة السحابية لمزامنة الصور مع جميع الزوار.';
           }
         } catch (cloudErr) {
           syncedToCloud = false;
           cloudSyncWarning =
+            cloudSyncWarning ||
             'تم حفظ التطبيق محلياً، لكن فشلت المزامنة السحابية للصور في Firestore. تأكد من الاتصال وحاول تحديث الإصدار مجدداً.';
           console.error('Cloud publish failed:', cloudErr);
         }
       } else {
         syncedToCloud = false;
         workingApp = {
-          ...savedApp,
+          ...workingApp,
           iconUrl:
             (await compressImageDataUrlForCloud(candidateIconUrl, 90_000, 256)) ||
             candidateIconUrl,
           screenshots: candidateScreenshots,
           syncedToCloud: false,
         };
-        if (!serverOnline) {
+        if (!serverOnline && !cloudSyncWarning) {
           cloudSyncWarning =
-            'تم إنشاء رابط مضغوط يعمل عبر واتساب. للحصول على رابط سحابي قصير جداً (مثل ?s=xxxxxx) يعمل من أي هاتف مع كل الصور، فعّل المزامنة السحابية عبر حساب Google.';
+            'تم إنشاء رابط مضغوط وتقصيره للمشاركة السريعة. للحصول على مزامنة سحابية دائمة للصور من أي جهاز، يمكنك تفعيل المزامنة عبر حساب Google.';
         }
       }
 
@@ -933,6 +1160,16 @@ export function UploadStudioView({
         ]);
       }
 
+      if (!isAlreadyShortUrl(shareUrl)) {
+        const shortened = await shortenShareUrl(shareUrl, {
+          serverOnline: effectiveServerLive,
+        }).catch(() => null);
+        if (shortened?.shortened) {
+          shareUrl = shortened.shortUrl;
+          setShortenedUrlsByApp((prev) => ({ ...prev, [finalApp.id]: shortened.shortUrl }));
+        }
+      }
+
       setUploadProgress(100);
       setUploading(false);
       setLastSavedBanner({
@@ -943,6 +1180,7 @@ export function UploadStudioView({
         cloudSyncWarning,
       });
       resetFormFields();
+      setAllowLocalOnlySave(false);
       onAppSaved(finalApp, isUpdate);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
@@ -1476,6 +1714,65 @@ export function UploadStudioView({
           </div>
         )}
 
+        {showGithubPatForm && !githubStatus?.connected && (
+          <div className="p-4 bg-[#F8F9FA] border border-[#E8EAED] rounded-xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-bold text-[#202124]">
+                ربط مباشر عبر GitHub Token (يعمل من GitHub Pages ومن أي متصفح)
+              </p>
+              <a
+                href="https://github.com/settings/tokens/new?scopes=repo&description=OmranPlayStore"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] font-semibold text-[#0B57D0] hover:underline inline-flex items-center gap-1"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>إنشاء رمز جديد بصلاحية repo</span>
+              </a>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                dir="ltr"
+                value={githubPatInput}
+                onChange={(e) => setGithubPatInput(e.target.value)}
+                placeholder="ghp_xxxxxxxxxxxxxxxxxxxx أو github_pat_..."
+                className="flex-1 px-3 py-2 text-xs font-mono bg-white border border-[#DADCE0] rounded-lg focus:outline-none focus:border-[#01875F]"
+              />
+              <button
+                type="button"
+                disabled={githubLoading}
+                onClick={() => void handleConnectGithubWithPat()}
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] disabled:opacity-60 rounded-lg transition-colors shrink-0"
+              >
+                {githubLoading ? 'جاري التحقق...' : 'تأكيد ربط GitHub'}
+              </button>
+            </div>
+            <p className="text-[11px] text-[#5F6368] leading-relaxed">
+              يُحفظ الرمز محلياً على متصفحك فقط لرفع حزم APK مباشرة إلى{' '}
+              <span className="font-mono" dir="ltr">
+                {githubRepo}
+              </span>{' '}
+              Releases حتى حجم 2 GB.
+            </p>
+          </div>
+        )}
+
+        {githubUploadingApk && (
+          <div className="p-3 bg-[#F8F9FA] border border-[#E8EAED] rounded-xl space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-semibold text-[#202124]">
+              <span>جاري رفع ملف APK إلى GitHub Releases...</span>
+              <span className="tabular-nums">{githubUploadProgress}%</span>
+            </div>
+            <div className="w-full h-2 bg-[#E8EAED] rounded-full overflow-hidden">
+              <div
+                className="h-full bg-[#202124] transition-all duration-150"
+                style={{ width: `${githubUploadProgress}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {githubMessage && (
           <div className="p-3 bg-[#E6F4EA] border border-[#01875F]/25 rounded-xl text-xs text-[#016E4D] font-medium flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -1584,7 +1881,16 @@ export function UploadStudioView({
                     {lastSavedBanner.shareUrl}
                   </code>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={shorteningBanner}
+                    onClick={() => void handleShortenBannerUrl()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#0B57D0] bg-[#E8F0FE] hover:bg-[#D2E3FC] disabled:opacity-60 rounded-md"
+                  >
+                    <Link2 className="w-3 h-3" />
+                    <span>{shorteningBanner ? 'جارٍ التقصير...' : 'تقصير الرابط'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={async () => {
@@ -1753,7 +2059,7 @@ export function UploadStudioView({
                               القصير:
                             </span>
                             <code className="font-mono text-[11px] truncate" dir="ltr">
-                              {shortLink}
+                              {shortenedUrlsByApp[item.id] || shortLink}
                             </code>
                           </div>
                         </div>
@@ -1768,6 +2074,17 @@ export function UploadStudioView({
                       >
                         <Copy className="w-3.5 h-3.5 text-[#01875F]" />
                         <span>{copiedCanonicalId === item.id ? 'تم النسخ' : 'نسخ الدائم'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={shorteningDashboardId === item.id}
+                        onClick={() => void handleShortenDashboardLink(item)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0B57D0] bg-[#E8F0FE] hover:bg-[#D2E3FC] border border-[#0B57D0]/20 disabled:opacity-60 rounded-lg transition-colors"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>
+                          {shorteningDashboardId === item.id ? 'جارٍ التقصير...' : 'تقصير الرابط'}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -2153,10 +2470,10 @@ export function UploadStudioView({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="external-apk-url" className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#202124]">
                 <Globe className="w-4 h-4 text-[#01875F] shrink-0" />
-                <span>رابط استضافة خارجية مباشر لملف APK (اختياري أو بديل عن الرفع المباشر)</span>
+                <span>رابط استضافة خارجية مباشر لملف APK (مطلوب للنشر عبر GitHub Pages أو بديل للرفع)</span>
               </label>
 
-              {apkFile && serverOnline && githubStatus?.connected && (
+              {apkFile && githubStatus?.connected && (
                 <button
                   type="button"
                   disabled={githubUploadingApk}
@@ -2168,7 +2485,9 @@ export function UploadStudioView({
                 >
                   <GitBranch className="w-3.5 h-3.5" />
                   <span>
-                    {githubUploadingApk ? 'جاري الرفع إلى GitHub...' : 'رفع APK الآن إلى GitHub Releases'}
+                    {githubUploadingApk
+                      ? `جاري الرفع إلى GitHub (${githubUploadProgress}%)`
+                      : 'رفع APK الآن إلى GitHub Releases'}
                   </span>
                 </button>
               )}
@@ -2236,13 +2555,31 @@ export function UploadStudioView({
                 </p>
               )
             ) : (
-              <p className="text-[11px] text-[#5F6368] leading-relaxed">
-                يمكنك لصق رابط تنزيل APK مباشر من{' '}
-                <span className="font-mono" dir="ltr">
-                  GitHub Releases
-                </span>{' '}
-                أو أي استضافة HTTPS خارجية (أو رفع ملف APK من الأعلى لاستخراج الأيقونة والبيانات وربطه معاً).
-              </p>
+              <div className="space-y-2">
+                <p className="text-[11px] text-[#5F6368] leading-relaxed">
+                  يمكنك لصق رابط تنزيل APK مباشر من{' '}
+                  <span className="font-mono" dir="ltr">
+                    GitHub Releases
+                  </span>{' '}
+                  أو أي استضافة HTTPS خارجية (أو ربط حساب GitHub بالأعلى لرفع حزم APK تلقائياً حتى 2 GB).
+                </p>
+                {!serverOnline && apkFile && !githubStatus?.connected && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-2">
+                    <p className="text-[11px] font-medium text-amber-900 leading-relaxed">
+                      أنت تعمل حالياً عبر GitHub Pages (استضافة ثابتة). لكي يعمل زر «تثبيت» عند مشاركة الرابط مع هواتف أخرى، اربط حساب GitHub بالأعلى للرفع التلقائي أو ضع رابط HTTPS مباشر للحزمة.
+                    </p>
+                    <label className="flex items-center gap-2 text-[11px] text-amber-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allowLocalOnlySave}
+                        onChange={(e) => setAllowLocalOnlySave(e.target.checked)}
+                        className="accent-[#01875F]"
+                      />
+                      <span>حفظ الحزمة محلياً على هذا المتصفح فقط (للتجربة الشخصية بدون مشاركة خارجية)</span>
+                    </label>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </section>
