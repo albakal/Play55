@@ -1,5 +1,6 @@
 export const STORE_NAME = 'Omran play store';
 export const ADMIN_EMAIL = 'mahmoudomran324@gmail.com';
+export const GITHUB_LINKED_EMAIL = 'omranyehya210@gmail.com';
 
 export const LEGACY_DEMO_APP_IDS = new Set<string>([
   'app-atlas-tasks',
@@ -14,6 +15,24 @@ export function isAdminEmail(email?: string | null): boolean {
   return typeof email === 'string' && email.trim().toLowerCase() === ADMIN_EMAIL;
 }
 
-export function isAdminUser(user?: { email?: string | null; isAdmin?: boolean } | null): boolean {
-  return Boolean(user && (user.isAdmin || isAdminEmail(user.email)));
+export function isGitHubStoreOwnerEmail(email?: string | null): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase() === GITHUB_LINKED_EMAIL;
 }
+
+export function isAdminUser(
+  user?: {
+    email?: string | null;
+    isAdmin?: boolean;
+    provider?: string | null;
+    githubEmail?: string | null;
+  } | null
+): boolean {
+  return Boolean(
+    user &&
+      (user.isAdmin ||
+        isAdminEmail(user.email) ||
+        (user.provider === 'github' && isGitHubStoreOwnerEmail(user.email)) ||
+        isGitHubStoreOwnerEmail(user.githubEmail))
+  );
+}
+

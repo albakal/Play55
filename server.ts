@@ -22,6 +22,24 @@ import {
   inspectApkSignatureDetails,
   signUnsignedApkBuffer,
 } from './server/apkSigner.ts';
+import {
+  assertPublicHttpsUrlSafe,
+  createGithubServerSession,
+  deleteGithubServerSession,
+  exchangeGithubOAuthCode,
+  fetchGithubProfileWithRepos,
+  getGithubServerSession,
+  GITHUB_COOKIE_NAME,
+  GITHUB_DEFAULT_REPO,
+  GITHUB_TARGET_EMAIL,
+  isAllowedOAuthOrigin,
+  normalizeGithubRepoSlug,
+  signGithubOAuthState,
+  streamExternalApkSafely,
+  uploadApkBufferToGithubRelease,
+  verifyGithubOAuthState,
+} from './server/githubService.ts';
+import { sanitizePublicHttpsApkUrl } from './src/utils/urlValidation.ts';
 
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.join(ROOT_DIR, 'data');
@@ -318,6 +336,53 @@ function clearSessionCookie(res: express.Response, req: express.Request): void {
     parts.push('SameSite=Lax');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function setGithubCookie(res: express.Response, req: express.Request, cookieValue: string): void {
+  const maxAgeSec = 7 * 24 * 60 * 60;
+  const parts = [
+    `${GITHUB_COOKIE_NAME}=${encodeURIComponent(cookieValue)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearGithubCookie(res: express.Response, req: express.Request): void {
+  const parts = [
+    `${GITHUB_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function resolveRequestAppOrigin(req: express.Request): string {
+  const envUrl = (process.env.APP_URL || '').trim();
+  if (envUrl && /^https?:\/\//i.test(envUrl)) {
+    try {
+      return new URL(envUrl).origin;
+    } catch {
+      // Fall back to request host headers
+    }
+  }
+  const proto = isHttpsRequest(req) ? 'https' : 'http';
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}`;
 }
 
 function hasSafeCookieMutationOrigin(req: express.Request): boolean {
@@ -851,6 +916,306 @@ async function startServer() {
     });
   });
 
+  // GitHub Integration Status (OAuth session or server-side GITHUB_TOKEN)
+  app.get('/api/github/status', async (req, res) => {
+    const oauthConfigured = Boolean(
+      process.env.GITHUB_CLIENT_ID?.trim() && process.env.GITHUB_CLIENT_SECRET?.trim()
+    );
+    const patConfigured = Boolean(process.env.GITHUB_TOKEN?.trim());
+    const defaultRepo = process.env.GITHUB_DEFAULT_REPO?.trim() || GITHUB_DEFAULT_REPO;
+    const developerUser = await verifyDeveloperRequest(req);
+    const cookies = parseCookies(req);
+
+    if (developerUser) {
+      const ghSession = getGithubServerSession(
+        SESSION_SECRET,
+        cookies[GITHUB_COOKIE_NAME],
+        developerUser.uid
+      );
+      if (ghSession) {
+        res.json({
+          oauthConfigured,
+          patConfigured,
+          connected: true,
+          mode: 'oauth',
+          targetEmailHint: GITHUB_TARGET_EMAIL,
+          defaultRepo,
+          profile: ghSession.profile,
+        });
+        return;
+      }
+
+      if (patConfigured && isServerAdminEmail(developerUser.email)) {
+        try {
+          const patProfile = await fetchGithubProfileWithRepos(process.env.GITHUB_TOKEN!.trim());
+          res.json({
+            oauthConfigured,
+            patConfigured,
+            connected: true,
+            mode: 'env-pat',
+            targetEmailHint: GITHUB_TARGET_EMAIL,
+            defaultRepo,
+            profile: patProfile,
+          });
+          return;
+        } catch {
+          // Fall through to unconnected response
+        }
+      }
+    }
+
+    res.json({
+      oauthConfigured,
+      patConfigured,
+      connected: false,
+      mode: 'none',
+      targetEmailHint: GITHUB_TARGET_EMAIL,
+      defaultRepo,
+      profile: null,
+    });
+  });
+
+  // GitHub OAuth Popup Authorization URL
+  app.get('/api/github/auth/url', async (req, res) => {
+    const developerUser = await verifyDeveloperRequest(req);
+    if (!developerUser) {
+      res.status(401).json({ error: 'يجب تسجيل الدخول بحساب المطور أولاً لربط حساب GitHub' });
+      return;
+    }
+
+    const clientId = (process.env.GITHUB_CLIENT_ID || '').trim();
+    const clientSecret = (process.env.GITHUB_CLIENT_SECRET || '').trim();
+    if (!clientId || !clientSecret) {
+      res.status(503).json({
+        error:
+          'لم يتم ضبط مفاتيح GITHUB_CLIENT_ID و GITHUB_CLIENT_SECRET في إعدادات الخادم بعد. يمكنك استخدام خانة رابط الاستضافة الخارجية أدناه مباشرةً.',
+      });
+      return;
+    }
+
+    const appOrigin = resolveRequestAppOrigin(req);
+    const requestedOrigin = isAllowedOAuthOrigin(req.query.origin) || appOrigin;
+    const redirectUri = `${appOrigin}/api/github/callback`;
+    const state = signGithubOAuthState(SESSION_SECRET, {
+      developerUid: developerUser.uid,
+      origin: requestedOrigin,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      scope: 'repo read:user user:email',
+      state,
+      login: GITHUB_TARGET_EMAIL,
+    });
+
+    res.json({
+      url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+      redirectUri,
+    });
+  });
+
+  // GitHub OAuth Callback (Popup exchanges code securely server-side and notifies opener)
+  app.get(['/api/github/callback', '/api/github/callback/'], async (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const oauthErr = typeof req.query.error_description === 'string'
+      ? req.query.error_description
+      : typeof req.query.error === 'string'
+      ? req.query.error
+      : '';
+
+    const parsedState = state ? verifyGithubOAuthState(SESSION_SECRET, state) : null;
+    const targetOrigin = (parsedState && isAllowedOAuthOrigin(parsedState.origin)) || resolveRequestAppOrigin(req);
+
+    const renderPopupCloseHtml = (payload: Record<string, unknown>, message: string, ok: boolean) => {
+      const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+      const safeOriginJson = JSON.stringify(targetOrigin).replace(/</g, '\\u003c');
+      const escapedMsg = message.replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c] || c));
+      res
+        .status(ok ? 200 : 400)
+        .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .send(`<!doctype html>
+<html lang="ar" dir="rtl">
+<head><meta charset="utf-8"><title>ربط GitHub - ${STORE_NAME}</title></head>
+<body style="font-family:system-ui,sans-serif;text-align:center;padding:3rem;color:#202124;">
+  <p style="font-size:16px;font-weight:600;">${escapedMsg}</p>
+  <script>
+    (function(){
+      try {
+        if (window.opener) {
+          window.opener.postMessage(${safeJson}, ${safeOriginJson});
+        }
+      } catch(e) {}
+      setTimeout(function(){ window.close(); }, 350);
+    })();
+  </script>
+</body>
+</html>`);
+    };
+
+    if (oauthErr || !code || !parsedState) {
+      renderPopupCloseHtml(
+        { type: 'GITHUB_OAUTH_ERROR', error: oauthErr || 'فشل التحقق من جلسة ربط GitHub' },
+        'تعذر إتمام ربط حساب GitHub؛ يمكنك إغلاق هذه النافذة والمحاولة مجدداً.',
+        false
+      );
+      return;
+    }
+
+    const clientId = (process.env.GITHUB_CLIENT_ID || '').trim();
+    const clientSecret = (process.env.GITHUB_CLIENT_SECRET || '').trim();
+    if (!clientId || !clientSecret) {
+      renderPopupCloseHtml(
+        { type: 'GITHUB_OAUTH_ERROR', error: 'GitHub OAuth not configured' },
+        'إعدادات ربط GitHub غير مكتملة على الخادم.',
+        false
+      );
+      return;
+    }
+
+    try {
+      const redirectUri = `${resolveRequestAppOrigin(req)}/api/github/callback`;
+      const accessToken = await exchangeGithubOAuthCode({
+        clientId,
+        clientSecret,
+        code,
+        redirectUri,
+      });
+      const profile = await fetchGithubProfileWithRepos(accessToken);
+      const { cookieValue } = createGithubServerSession(
+        SESSION_SECRET,
+        parsedState.developerUid,
+        accessToken,
+        profile
+      );
+      setGithubCookie(res, req, cookieValue);
+      renderPopupCloseHtml(
+        { type: 'GITHUB_OAUTH_SUCCESS', profile },
+        `تم ربط حساب GitHub (${profile.login}) بنجاح! تغلق النافذة تلقائياً...`,
+        true
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'فشل الاتصال بـ GitHub';
+      renderPopupCloseHtml(
+        { type: 'GITHUB_OAUTH_ERROR', error: msg },
+        msg,
+        false
+      );
+    }
+  });
+
+  app.post('/api/github/logout', async (req, res) => {
+    const developerUser = await verifyDeveloperRequest(req);
+    if (!developerUser || !hasSafeCookieMutationOrigin(req)) {
+      res.status(401).json({ error: 'طلب غير مصرح به' });
+      return;
+    }
+    const cookies = parseCookies(req);
+    deleteGithubServerSession(SESSION_SECRET, cookies[GITHUB_COOKIE_NAME]);
+    clearGithubCookie(res, req);
+    res.json({ ok: true });
+  });
+
+  // Upload APK binary directly to connected GitHub Releases (omranyehya210@gmail.com account/repo)
+  app.post(
+    '/api/github/upload-apk',
+    async (req, res, next) => {
+      if (!hasSafeCookieMutationOrigin(req)) {
+        res.status(403).json({ error: 'مصدر الطلب غير مصرح به' });
+        return;
+      }
+      const developerUser = await verifyDeveloperRequest(req);
+      if (!developerUser) {
+        res.status(401).json({ error: 'يجب تسجيل الدخول بحساب المطور أولاً' });
+        return;
+      }
+      res.locals.developerUser = developerUser;
+      next();
+    },
+    upload.single('apk'),
+    async (req, res) => {
+      const uploaded = req.file;
+      try {
+        if (!uploaded) {
+          res.status(400).json({ error: 'يرجى إرفاق ملف APK لرفعه إلى GitHub Releases' });
+          return;
+        }
+        const developerUser = res.locals.developerUser as VerifiedDeveloper;
+        const cookies = parseCookies(req);
+        const ghSession = getGithubServerSession(
+          SESSION_SECRET,
+          cookies[GITHUB_COOKIE_NAME],
+          developerUser.uid
+        );
+        const envPat =
+          isServerAdminEmail(developerUser.email) && process.env.GITHUB_TOKEN?.trim()
+            ? process.env.GITHUB_TOKEN.trim()
+            : '';
+        const accessToken = ghSession?.accessToken || envPat;
+        if (!accessToken) {
+          res.status(401).json({
+            error: 'يرجى ربط حساب GitHub أولاً من الزر المخصص قبل رفع الحزمة إلى GitHub Releases.',
+          });
+          return;
+        }
+
+        const body = req.body as Record<string, string>;
+        const repoSlug = normalizeGithubRepoSlug(body.repo);
+        let apkBuffer: Buffer = await fs.promises.readFile(uploaded.path);
+        let inspection = await inspectApkBuffer(apkBuffer);
+        if (!inspection.valid) {
+          res.status(400).json({ error: inspection.error || 'ملف APK غير صالح' });
+          return;
+        }
+        if (!inspection.isSignedApk && body.autoSignUnsigned === 'true') {
+          try {
+            const signed = await signUnsignedApkBuffer(apkBuffer);
+            if (!signed.alreadySigned) {
+              apkBuffer = signed.signedBuffer;
+              inspection = await inspectApkBuffer(apkBuffer);
+            }
+          } catch {
+            // Keep original buffer if signing fails
+          }
+        }
+
+        const cleanPkg = safeSlug(body.packageName || body.appName || 'app');
+        const cleanVer = safeSlug(body.versionName || '1.0.0');
+        const tagName = (body.tagName || `${cleanPkg}-v${cleanVer}`).slice(0, 64);
+        const assetFilename = `${cleanPkg}-v${cleanVer}.apk`;
+
+        const releaseInfo = await uploadApkBufferToGithubRelease({
+          accessToken,
+          repo: repoSlug,
+          tagName,
+          releaseName: `${(body.appName || cleanPkg).trim()} v${cleanVer}`,
+          notes: body.whatsNew || `تم النشر عبر ${STORE_NAME}`,
+          assetFilename,
+          apkBuffer,
+        });
+
+        res.json({
+          ok: true,
+          ...releaseInfo,
+          sizeMB: Math.max(Number((apkBuffer.byteLength / (1024 * 1024)).toFixed(2)), 0.01),
+          sha256: inspection.sha256,
+          isSignedApk: inspection.isSignedApk,
+          isBinaryManifest: inspection.isBinaryManifest,
+          signatureScheme: inspection.signatureScheme || null,
+          signerCertSha256: inspection.signerCertSha256 || null,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'فشل رفع حزمة APK إلى GitHub Releases';
+        res.status(400).json({ error: message });
+      } finally {
+        if (uploaded?.path) {
+          fs.promises.unlink(uploaded.path).catch(() => {});
+        }
+      }
+    }
+  );
+
   // Generated SVG icons for secondary seeded apps
   app.get('/api/brand-icon/:slug', (req, res) => {
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
@@ -957,10 +1322,6 @@ async function startServer() {
         const developerUser = res.locals.developerUser as VerifiedDeveloper;
         const files = req.files as Record<string, Express.Multer.File[]> | undefined;
         const apkFile = files?.apk?.[0];
-        if (!apkFile) {
-          res.status(400).json({ error: 'يرجى إرفاق ملف APK الخاص بالتطبيق' });
-          return;
-        }
 
         const ALLOWED_CATEGORIES: AppCategory[] = [
           'الإنتاجية',
@@ -972,6 +1333,30 @@ async function startServer() {
           'الألعاب',
         ];
         const body = req.body as Record<string, string>;
+        const rawExternalUrl = (body.externalApkUrl || '').trim();
+        let safeExternalApkUrl: string | undefined;
+        if (rawExternalUrl) {
+          try {
+            safeExternalApkUrl = await assertPublicHttpsUrlSafe(rawExternalUrl);
+          } catch (urlErr) {
+            if (apkFile?.path) fs.promises.unlink(apkFile.path).catch(() => {});
+            res.status(400).json({
+              error:
+                urlErr instanceof Error
+                  ? urlErr.message
+                  : 'رابط الاستضافة الخارجية غير صالح؛ يجب استخدام رابط HTTPS عام ومباشر.',
+            });
+            return;
+          }
+        }
+
+        if (!apkFile && !safeExternalApkUrl) {
+          res.status(400).json({
+            error: 'يرجى إرفاق ملف APK الخاص بالتطبيق أو إدخال رابط استضافة خارجية صالح (HTTPS)',
+          });
+          return;
+        }
+
         const name = (body.name || '').trim();
         const developer = (body.developer || '').trim() || developerUser.name || 'مطور مستقل';
         const rawCategory = (body.category || '').trim() as AppCategory;
@@ -982,37 +1367,49 @@ async function startServer() {
         const fullDescription = (body.fullDescription || '').trim() || shortDescription;
 
         if (!name || !shortDescription) {
+          if (apkFile?.path) fs.promises.unlink(apkFile.path).catch(() => {});
           res.status(400).json({ error: 'يرجى إدخال اسم التطبيق والوصف المختصر' });
           return;
         }
 
-        const apkStat = await fs.promises.stat(apkFile.path).catch(() => null);
-        if (!apkStat || apkStat.size <= 0) {
-          fs.promises.unlink(apkFile.path).catch(() => {});
-          res.status(400).json({ error: 'ملف APK المرفوع فارغ أو لم يُحفظ على مساحة التخزين' });
-          return;
-        }
+        let apkBuffer: Buffer | null = null;
+        let inspection: ApkInspectionResult = {
+          valid: true,
+          isBinaryManifest: false,
+          isSignedApk: false,
+          sha256: typeof body.apkSha256 === 'string' && body.apkSha256 ? body.apkSha256.slice(0, 128) : '',
+        };
+        let finalSizeBytes = Math.round((Number(body.sizeMB) || 1) * 1024 * 1024);
 
-        let apkBuffer: Buffer = await fs.promises.readFile(apkFile.path);
-        let inspection = await inspectApkBuffer(apkBuffer);
-        if (!inspection.valid) {
-          fs.promises.unlink(apkFile.path).catch(() => {});
-          res.status(400).json({ error: inspection.error || 'ملف APK غير صالح' });
-          return;
-        }
+        if (apkFile) {
+          const apkStat = await fs.promises.stat(apkFile.path).catch(() => null);
+          if (!apkStat || apkStat.size <= 0) {
+            fs.promises.unlink(apkFile.path).catch(() => {});
+            res.status(400).json({ error: 'ملف APK المرفوع فارغ أو لم يُحفظ على مساحة التخزين' });
+            return;
+          }
 
-        let finalSizeBytes = apkStat.size;
-        if (!inspection.isSignedApk && body.autoSignUnsigned === 'true') {
-          try {
-            const signed = await signUnsignedApkBuffer(apkBuffer);
-            if (!signed.alreadySigned) {
-              await fs.promises.writeFile(apkFile.path, signed.signedBuffer);
-              apkBuffer = signed.signedBuffer;
-              finalSizeBytes = signed.signedBuffer.byteLength;
-              inspection = await inspectApkBuffer(apkBuffer);
+          apkBuffer = await fs.promises.readFile(apkFile.path);
+          inspection = await inspectApkBuffer(apkBuffer);
+          if (!inspection.valid) {
+            fs.promises.unlink(apkFile.path).catch(() => {});
+            res.status(400).json({ error: inspection.error || 'ملف APK غير صالح' });
+            return;
+          }
+
+          finalSizeBytes = apkStat.size;
+          if (!inspection.isSignedApk && body.autoSignUnsigned === 'true') {
+            try {
+              const signed = await signUnsignedApkBuffer(apkBuffer);
+              if (!signed.alreadySigned) {
+                await fs.promises.writeFile(apkFile.path, signed.signedBuffer);
+                apkBuffer = signed.signedBuffer;
+                finalSizeBytes = signed.signedBuffer.byteLength;
+                inspection = await inspectApkBuffer(apkBuffer);
+              }
+            } catch (signErr) {
+              console.warn('Auto-sign skipped:', signErr);
             }
-          } catch (signErr) {
-            console.warn('Auto-sign skipped:', signErr);
           }
         }
 
@@ -1037,7 +1434,7 @@ async function startServer() {
           if (!parsePortableImageRef(body.portableIconUrl)) {
             iconUrl = `./uploads/icons/${iconFile.filename}`;
           }
-        } else if (!parsePortableImageRef(body.portableIconUrl)) {
+        } else if (!parsePortableImageRef(body.portableIconUrl) && apkBuffer) {
           const extractedIcon = await extractBestIconFromApkBuffer(apkBuffer);
           if (extractedIcon) {
             iconUrl = extractedIcon;
@@ -1073,13 +1470,16 @@ async function startServer() {
         const versionName = (body.versionName || '').trim() || '1.0.0';
         const versionCode = (body.versionCode || '').trim() || '1';
         const whatsNew = (body.whatsNew || '').trim() || `الإصدار الأولي على منصة ${STORE_NAME}.`;
+        const resolvedPkgName = (body.packageName || '').trim() || `com.app.${safeSlug(name).toLowerCase()}`;
+        const resolvedApkFilename =
+          apkFile?.filename || `${safeSlug(resolvedPkgName)}-v${safeSlug(versionName)}.apk`;
         const initialVersionRecord: AppVersionRecord = {
           id: `ver-${crypto.randomBytes(4).toString('hex')}`,
           versionName,
           versionCode,
           sizeMB: normalizedSizeMB,
-          apkFilename: apkFile.filename,
-          apkSha256: inspection.sha256,
+          apkFilename: resolvedApkFilename,
+          ...(inspection.sha256 ? { apkSha256: inspection.sha256 } : {}),
           whatsNew,
           releasedAt: now,
         };
@@ -1092,7 +1492,7 @@ async function startServer() {
           shortDescription,
           fullDescription,
           whatsNew,
-          packageName: (body.packageName || '').trim() || `com.app.${safeSlug(name).toLowerCase()}`,
+          packageName: resolvedPkgName,
           versionName,
           versionCode,
           minAndroid: (body.minAndroid || '').trim() || 'Android 8.0+',
@@ -1100,15 +1500,16 @@ async function startServer() {
           sizeMB: normalizedSizeMB,
           iconUrl,
           screenshots,
-          apkFilename: apkFile.filename,
-          hasCustomApk: true,
-          hostedOnStore: true,
+          apkFilename: resolvedApkFilename,
+          hasCustomApk: Boolean(apkFile),
+          hostedOnStore: Boolean(apkFile),
+          ...(safeExternalApkUrl ? { externalApkUrl: safeExternalApkUrl } : {}),
           versionHistory: [initialVersionRecord],
           isBinaryManifest: inspection.isBinaryManifest,
           isSignedApk: inspection.isSignedApk,
           signatureScheme: inspection.signatureScheme,
           signerCertSha256: inspection.signerCertSha256,
-          apkSha256: inspection.sha256,
+          ...(inspection.sha256 ? { apkSha256: inspection.sha256 } : {}),
           permissionsCount: Number(body.permissionsCount) || 0,
           downloads: 1,
           averageRating: 0,
@@ -1330,6 +1731,27 @@ async function startServer() {
           });
         }
 
+        const rawExternalUrl = (body.externalApkUrl || '').trim();
+        let nextExternalApkUrl = target.externalApkUrl;
+        if (body.clearExternalApkUrl === 'true') {
+          nextExternalApkUrl = undefined;
+        } else if (rawExternalUrl) {
+          try {
+            nextExternalApkUrl = await assertPublicHttpsUrlSafe(rawExternalUrl);
+          } catch (urlErr) {
+            if (apkFile?.path) fs.promises.unlink(apkFile.path).catch(() => {});
+            res.status(400).json({
+              error:
+                urlErr instanceof Error
+                  ? urlErr.message
+                  : 'رابط الاستضافة الخارجية غير صالح؛ يجب استخدام رابط HTTPS عام ومباشر.',
+            });
+            return;
+          }
+        } else if (apkFile) {
+          nextExternalApkUrl = undefined;
+        }
+
         target.name = name;
         target.developer = developer;
         target.category = category;
@@ -1346,14 +1768,18 @@ async function startServer() {
         target.screenshots = nextScreenshots;
         target.apkFilename = nextApkFilename;
         target.hasCustomApk = target.hasCustomApk || Boolean(apkFile);
-        target.hostedOnStore = true;
+        target.hostedOnStore = Boolean(target.hasCustomApk);
         target.versionHistory = existingHistory.slice(0, 25);
         target.isBinaryManifest = nextBinaryManifest;
         target.isSignedApk = nextSignedApk;
         target.signatureScheme = nextSignatureScheme;
         target.signerCertSha256 = nextSignerCertSha256;
         target.apkSha256 = nextSha256;
-        delete target.externalApkUrl;
+        if (nextExternalApkUrl) {
+          target.externalApkUrl = nextExternalApkUrl;
+        } else {
+          delete target.externalApkUrl;
+        }
         target.permissionsCount = nextPermissionsCount;
         target.serverSynced = true;
         target.shortCode = target.shortCode || generateShortCodeForAppId(target.id);
@@ -1389,19 +1815,39 @@ async function startServer() {
       return;
     }
     const storeDownloadUrl = `/apps/${encodeURIComponent(found.id)}/download.apk`;
+    const safeExternalUrl = sanitizePublicHttpsApkUrl(found.externalApkUrl);
+
     if (found.hasCustomApk) {
-      if (!found.apkFilename) {
-        res.status(404).json({
-          valid: false,
-          hostedOnStore: false,
-          hostedFilePresent: false,
-          error: 'ملف APK غير موجود على مساحة تخزين المتجر.',
+      const resolvedApk = found.apkFilename
+        ? path.resolve(APKS_DIR, path.basename(found.apkFilename))
+        : '';
+      const baseResolved = path.resolve(APKS_DIR) + path.sep;
+      const diskExists = Boolean(resolvedApk && resolvedApk.startsWith(baseResolved) && fs.existsSync(resolvedApk));
+
+      if (diskExists) {
+        const buf = await fs.promises.readFile(resolvedApk);
+        const inspection = await inspectApkBuffer(buf);
+        res.json({
+          valid: inspection.valid,
+          isBinaryManifest: inspection.isBinaryManifest,
+          isSignedApk: inspection.isSignedApk,
+          signatureScheme: inspection.signatureScheme || null,
+          signerCertSha256: inspection.signerCertSha256 || null,
+          sha256: inspection.sha256,
+          sizeBytes: buf.byteLength,
+          packageName: found.packageName,
+          versionName: found.versionName,
+          hasCustomApk: true,
+          hostedOnStore: true,
+          hostedOnExternal: Boolean(safeExternalUrl),
+          externalApkUrl: safeExternalUrl || null,
+          hostedFilePresent: true,
+          downloadUrl: storeDownloadUrl,
         });
         return;
       }
-      const resolvedApk = path.resolve(APKS_DIR, path.basename(found.apkFilename));
-      const baseResolved = path.resolve(APKS_DIR) + path.sep;
-      if (!resolvedApk.startsWith(baseResolved) || !fs.existsSync(resolvedApk)) {
+
+      if (!safeExternalUrl) {
         res.status(404).json({
           valid: false,
           hostedOnStore: false,
@@ -1410,22 +1856,25 @@ async function startServer() {
         });
         return;
       }
-      const buf = await fs.promises.readFile(resolvedApk);
-      const inspection = await inspectApkBuffer(buf);
+    }
+
+    if (safeExternalUrl) {
       res.json({
-        valid: inspection.valid,
-        isBinaryManifest: inspection.isBinaryManifest,
-        isSignedApk: inspection.isSignedApk,
-        signatureScheme: inspection.signatureScheme || null,
-        signerCertSha256: inspection.signerCertSha256 || null,
-        sha256: inspection.sha256,
-        sizeBytes: buf.byteLength,
+        valid: true,
+        isBinaryManifest: Boolean(found.isBinaryManifest),
+        isSignedApk: Boolean(found.isSignedApk),
+        signatureScheme: found.signatureScheme || null,
+        signerCertSha256: found.signerCertSha256 || null,
+        sha256: found.apkSha256 || null,
+        sizeBytes: Math.round(found.sizeMB * 1024 * 1024),
         packageName: found.packageName,
         versionName: found.versionName,
-        hasCustomApk: true,
-        hostedOnStore: true,
-        hostedFilePresent: true,
-        downloadUrl: storeDownloadUrl,
+        hasCustomApk: Boolean(found.hasCustomApk),
+        hostedOnStore: false,
+        hostedOnExternal: true,
+        externalApkUrl: safeExternalUrl,
+        hostedFilePresent: false,
+        downloadUrl: safeExternalUrl,
       });
       return;
     }
@@ -1442,6 +1891,7 @@ async function startServer() {
       versionName: found.versionName,
       hasCustomApk: false,
       hostedOnStore: true,
+      hostedOnExternal: false,
       hostedFilePresent: false,
       downloadUrl: storeDownloadUrl,
     });
@@ -1454,46 +1904,71 @@ async function startServer() {
   ): Promise<void> {
     const downloadFilename = `${safeSlug(found.packageName)}-v${safeSlug(found.versionName)}.apk`;
     const dispositionMode = req.query.mode === 'open' ? 'inline' : 'attachment';
+    const safeExternalUrl = sanitizePublicHttpsApkUrl(found.externalApkUrl);
+
+    if (found.hasCustomApk) {
+      const resolvedApk = found.apkFilename
+        ? path.resolve(APKS_DIR, path.basename(found.apkFilename))
+        : '';
+      const baseResolved = path.resolve(APKS_DIR) + path.sep;
+      const diskExists = Boolean(resolvedApk && resolvedApk.startsWith(baseResolved) && fs.existsSync(resolvedApk));
+      if (diskExists) {
+        res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+        res.setHeader('Content-Disposition', `${dispositionMode}; filename="${downloadFilename}"`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        if (found.apkSha256) {
+          res.setHeader('ETag', `"${found.apkSha256}"`);
+        }
+        const stat = await fs.promises.stat(resolvedApk);
+        const totalSize = stat.size;
+        const rangeHeader = req.headers.range;
+        if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+          const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
+          const start = startStr ? Number(startStr) : 0;
+          const end = endStr ? Math.min(Number(endStr), totalSize - 1) : totalSize - 1;
+          if (start >= 0 && start <= end && end < totalSize) {
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            fs.createReadStream(resolvedApk, { start, end }).pipe(res);
+            return;
+          }
+        }
+        res.setHeader('Content-Length', String(totalSize));
+        fs.createReadStream(resolvedApk).pipe(res);
+        return;
+      }
+
+      if (!safeExternalUrl) {
+        res.status(404).json({ error: 'تعذر العثور على ملف APK المستضاف على خوادم المتجر' });
+        return;
+      }
+    }
+
+    if (safeExternalUrl) {
+      try {
+        const streamed = await streamExternalApkSafely(
+          safeExternalUrl,
+          req,
+          res,
+          downloadFilename,
+          dispositionMode
+        );
+        if (streamed) return;
+      } catch (err) {
+        console.warn('External APK stream fallback error:', err);
+      }
+      res.status(502).json({ error: 'تعذر جلب ملف APK من رابط الاستضافة الخارجية حالياً' });
+      return;
+    }
+
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
     res.setHeader('Content-Disposition', `${dispositionMode}; filename="${downloadFilename}"`);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-    if (found.apkSha256) {
-      res.setHeader('ETag', `"${found.apkSha256}"`);
-    }
-
-    if (found.hasCustomApk) {
-      if (!found.apkFilename) {
-        res.status(404).json({ error: 'ملف APK غير متوفر حالياً على خوادم المتجر' });
-        return;
-      }
-      const resolvedApk = path.resolve(APKS_DIR, path.basename(found.apkFilename));
-      const baseResolved = path.resolve(APKS_DIR) + path.sep;
-      if (!resolvedApk.startsWith(baseResolved) || !fs.existsSync(resolvedApk)) {
-        res.status(404).json({ error: 'تعذر العثور على ملف APK المستضاف على خوادم المتجر' });
-        return;
-      }
-      const stat = await fs.promises.stat(resolvedApk);
-      const totalSize = stat.size;
-      const rangeHeader = req.headers.range;
-      if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
-        const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
-        const start = startStr ? Number(startStr) : 0;
-        const end = endStr ? Math.min(Number(endStr), totalSize - 1) : totalSize - 1;
-        if (start >= 0 && start <= end && end < totalSize) {
-          res.status(206);
-          res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
-          res.setHeader('Content-Length', String(end - start + 1));
-          fs.createReadStream(resolvedApk, { start, end }).pipe(res);
-          return;
-        }
-      }
-      res.setHeader('Content-Length', String(totalSize));
-      fs.createReadStream(resolvedApk).pipe(res);
-      return;
-    }
-
     const buf = await buildDynamicApkBuffer(found);
     res.setHeader('Content-Length', String(buf.length));
     res.send(buf);

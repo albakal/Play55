@@ -9,6 +9,7 @@ import type {
 } from '../types.ts';
 import { DEFAULT_APP_ICON, FALLBACK_APPS, FALLBACK_REVIEWS } from '../catalog/fallbackStore.ts';
 import { isAdminEmail, LEGACY_DEMO_APP_IDS, STORE_NAME } from '../config/storeConfig.ts';
+import { sanitizePublicHttpsApkUrl } from './urlValidation.ts';
 
 const DB_NAME = 'app_store_plus_db';
 const DB_VERSION = 2;
@@ -541,7 +542,8 @@ export async function localClearSession(): Promise<void> {
 }
 
 export async function localPublishApp(params: {
-  apkFile: File;
+  apkFile: File | null;
+  externalApkUrl?: string;
   iconSource: Blob | null;
   screenshots: File[];
   name: string;
@@ -563,6 +565,11 @@ export async function localPublishApp(params: {
   permissionsCount: number;
   owner: DeveloperSessionUser;
 }): Promise<StoreApp> {
+  const safeExternalUrl = sanitizePublicHttpsApkUrl(params.externalApkUrl);
+  if (!params.apkFile && !safeExternalUrl) {
+    throw new Error('يرجى إرفاق ملف APK أو إدخال رابط استضافة خارجية صالح (HTTPS).');
+  }
+
   const db = await openLocalDb();
   const appId = randomId('app');
 
@@ -582,17 +589,20 @@ export async function localPublishApp(params: {
   const versionCode = params.versionCode.trim() || '1';
   const whatsNew = params.whatsNew.trim() || `الإصدار الأولي على منصة ${STORE_NAME}.`;
   const normalizedSize = Math.max(params.sizeMB, 0.01);
+  const apkFilename =
+    params.apkFile?.name || `${(params.packageName.trim() || 'app').replace(/[^a-zA-Z0-9._-]+/g, '-')}-v${versionName}.apk`;
   const initialVersion: AppVersionRecord = {
     id: randomId('ver'),
     versionName,
     versionCode,
     sizeMB: normalizedSize,
-    apkFilename: params.apkFile.name,
+    apkFilename,
     apkSha256: params.apkSha256,
     whatsNew,
     releasedAt: now,
   };
 
+  const hasLocalApk = Boolean(params.apkFile);
   const newApp: StoreApp = {
     id: appId,
     name: params.name.trim(),
@@ -609,9 +619,10 @@ export async function localPublishApp(params: {
     sizeMB: normalizedSize,
     iconUrl,
     screenshots: screenshotUrls,
-    apkFilename: params.apkFile.name,
-    hasCustomApk: true,
-    hostedOnStore: true,
+    apkFilename,
+    hasCustomApk: hasLocalApk,
+    hostedOnStore: hasLocalApk,
+    externalApkUrl: safeExternalUrl || undefined,
     versionHistory: [initialVersion],
     isBinaryManifest: params.isBinaryManifest,
     isSignedApk: params.isSignedApk,
@@ -629,7 +640,9 @@ export async function localPublishApp(params: {
     updatedAt: now,
   };
 
-  await idbPut(db, 'apkBlobs', { appId, blob: params.apkFile });
+  if (params.apkFile) {
+    await idbPut(db, 'apkBlobs', { appId, blob: params.apkFile });
+  }
   await idbPut(db, 'apps', newApp);
   return newApp;
 }
@@ -637,6 +650,8 @@ export async function localPublishApp(params: {
 export async function localUpdateApp(params: {
   existingApp: StoreApp;
   apkFile: File | null;
+  externalApkUrl?: string;
+  clearExternalApkUrl?: boolean;
   iconSource: Blob | null;
   screenshots: File[];
   name: string;
@@ -728,6 +743,10 @@ export async function localUpdateApp(params: {
     });
   }
 
+  const nextExternalApkUrl = params.clearExternalApkUrl
+    ? undefined
+    : sanitizePublicHttpsApkUrl(params.externalApkUrl) || params.existingApp.externalApkUrl;
+
   const updatedApp: StoreApp = {
     ...params.existingApp,
     name: params.name.trim() || params.existingApp.name,
@@ -746,13 +765,13 @@ export async function localUpdateApp(params: {
     screenshots: screenshotUrls,
     apkFilename: nextApkFilename,
     hasCustomApk: params.existingApp.hasCustomApk || Boolean(params.apkFile),
-    hostedOnStore: true,
+    hostedOnStore: Boolean(params.existingApp.hasCustomApk || params.apkFile),
     versionHistory: existingHistory.slice(0, 25),
     isBinaryManifest: params.isBinaryManifest ?? params.existingApp.isBinaryManifest,
     isSignedApk: params.isSignedApk ?? params.existingApp.isSignedApk,
     signatureScheme: params.signatureScheme ?? params.existingApp.signatureScheme,
     apkSha256: nextSha256,
-    externalApkUrl: undefined,
+    externalApkUrl: nextExternalApkUrl,
     permissionsCount: params.permissionsCount ?? params.existingApp.permissionsCount,
     updatedAt: now,
   };

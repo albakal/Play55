@@ -908,7 +908,13 @@ export function AppDetailView({
             <div className="flex items-center justify-between gap-4 py-1.5 border-b border-[#E8EAED]">
               <dt className="text-[#5F6368]">استضافة الحزمة</dt>
               <dd className="text-[#01875F] font-semibold text-xs">
-                خوادم {STORE_NAME} المباشرة
+                {app.hasCustomApk && !app.externalApkUrl
+                  ? `خوادم ${STORE_NAME} المباشرة`
+                  : app.externalApkUrl?.includes('github.com')
+                  ? 'GitHub Releases المباشر'
+                  : app.externalApkUrl
+                  ? 'استضافة خارجية آمنة (HTTPS)'
+                  : `خوادم ${STORE_NAME} المباشرة`}
               </dd>
             </div>
             <div className="flex items-center justify-between gap-4 py-1.5 border-b border-[#E8EAED]">

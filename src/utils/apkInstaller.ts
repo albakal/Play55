@@ -7,6 +7,7 @@ import {
 } from './localStoreEngine.ts';
 import { recordAppDownload } from './installHistory.ts';
 import { resolveStorePath } from './shareLink.ts';
+import { isGitHubReleaseApkUrl, sanitizePublicHttpsApkUrl } from './urlValidation.ts';
 
 export type InstallStage =
   | 'idle'
@@ -32,6 +33,8 @@ export interface ApkVerificationInfo {
   signerCertSha256?: string | null;
   sha256?: string | null;
   hostedOnStore?: boolean;
+  hostedOnExternal?: boolean;
+  externalApkUrl?: string | null;
   viaBlob?: boolean;
 }
 
@@ -273,6 +276,8 @@ export async function prepareApkForInstall(
     viaBlob: false,
   };
 
+  const safeExternalUrl = sanitizePublicHttpsApkUrl(app.externalApkUrl);
+
   try {
     const verifyRes = await fetch(
       resolveStorePath(`api/apps/${encodeURIComponent(app.id)}/verify-apk`),
@@ -282,51 +287,66 @@ export async function prepareApkForInstall(
     if (ct.includes('application/json')) {
       backendOnline = true;
       if (!verifyRes.ok) {
-        onProgress({
-          stage: 'error',
-          statusLabel: 'تعذر تجهيز الحزمة',
-          percent: 0,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          error: 'تعذر العثور على حزمة APK المستضافة على خادم المتجر لهذا التطبيق.',
-        });
-        return null;
+        if (safeExternalUrl) {
+          verified = true;
+          apkCheckInfo = {
+            ...apkCheckInfo,
+            hostedOnStore: false,
+            hostedOnExternal: true,
+            externalApkUrl: safeExternalUrl,
+          };
+        } else {
+          onProgress({
+            stage: 'error',
+            statusLabel: 'تعذر تجهيز الحزمة',
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            error: 'تعذر العثور على حزمة APK المستضافة على خادم المتجر لهذا التطبيق.',
+          });
+          return null;
+        }
+      } else {
+        const vData = (await verifyRes.json()) as {
+          valid: boolean;
+          isBinaryManifest: boolean;
+          isSignedApk: boolean;
+          signatureScheme?: string | null;
+          signerCertSha256?: string | null;
+          sha256?: string | null;
+          hostedOnStore?: boolean;
+          hostedOnExternal?: boolean;
+          externalApkUrl?: string | null;
+          sizeBytes?: number;
+        };
+        if (!vData.valid) {
+          onProgress({
+            stage: 'error',
+            statusLabel: 'تعذر تجهيز الحزمة',
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            error: 'ملف APK تالف أو غير مكتمل، تم إيقاف التثبيت لحماية جهازك.',
+          });
+          return null;
+        }
+        if (vData.sizeBytes && vData.sizeBytes > 0) {
+          expectedSizeBytes = vData.sizeBytes;
+        }
+        resolvedSha256 = vData.sha256 || resolvedSha256;
+        apkCheckInfo = {
+          isBinaryManifest: Boolean(vData.isBinaryManifest),
+          isSignedApk: Boolean(vData.isSignedApk),
+          signatureScheme: vData.signatureScheme || app.signatureScheme || null,
+          signerCertSha256: vData.signerCertSha256 || app.signerCertSha256 || null,
+          sha256: resolvedSha256,
+          hostedOnStore: Boolean(vData.hostedOnStore ?? true),
+          hostedOnExternal: Boolean(vData.hostedOnExternal),
+          externalApkUrl: sanitizePublicHttpsApkUrl(vData.externalApkUrl) || safeExternalUrl,
+          viaBlob: false,
+        };
+        verified = true;
       }
-      const vData = (await verifyRes.json()) as {
-        valid: boolean;
-        isBinaryManifest: boolean;
-        isSignedApk: boolean;
-        signatureScheme?: string | null;
-        signerCertSha256?: string | null;
-        sha256?: string | null;
-        hostedOnStore?: boolean;
-        sizeBytes?: number;
-      };
-      if (!vData.valid) {
-        onProgress({
-          stage: 'error',
-          statusLabel: 'تعذر تجهيز الحزمة',
-          percent: 0,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          error: 'ملف APK تالف أو غير مكتمل، تم إيقاف التثبيت لحماية جهازك.',
-        });
-        return null;
-      }
-      if (vData.sizeBytes && vData.sizeBytes > 0) {
-        expectedSizeBytes = vData.sizeBytes;
-      }
-      resolvedSha256 = vData.sha256 || resolvedSha256;
-      apkCheckInfo = {
-        isBinaryManifest: Boolean(vData.isBinaryManifest),
-        isSignedApk: Boolean(vData.isSignedApk),
-        signatureScheme: vData.signatureScheme || app.signatureScheme || null,
-        signerCertSha256: vData.signerCertSha256 || app.signerCertSha256 || null,
-        sha256: resolvedSha256,
-        hostedOnStore: Boolean(vData.hostedOnStore ?? true),
-        viaBlob: false,
-      };
-      verified = true;
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return null;
@@ -335,7 +355,20 @@ export async function prepareApkForInstall(
 
   if (!backendOnline) {
     const hasLocalBlob = await localHasStoredApkBlob(app.id);
-    if (app.hasCustomApk && !hasLocalBlob) {
+    if (!hasLocalBlob && safeExternalUrl) {
+      apkCheckInfo = {
+        isBinaryManifest: Boolean(app.isBinaryManifest),
+        isSignedApk: Boolean(app.isSignedApk),
+        signatureScheme: app.signatureScheme || null,
+        signerCertSha256: app.signerCertSha256 || null,
+        sha256: resolvedSha256,
+        hostedOnStore: false,
+        hostedOnExternal: true,
+        externalApkUrl: safeExternalUrl,
+        viaBlob: false,
+      };
+      verified = true;
+    } else if (app.hasCustomApk && !hasLocalBlob) {
       onProgress({
         stage: 'error',
         statusLabel: 'تعذر تجهيز الحزمة',
@@ -346,30 +379,32 @@ export async function prepareApkForInstall(
           'حزمة APK محفوظة على خادم الاستضافة الكامل للمتجر؛ يرجى فتح التطبيق عبر نطاق الخادم المباشر للبدء بالتثبيت.',
       });
       return null;
+    } else {
+      const localCheck = await localVerifyApkBlob(app);
+      if (!localCheck.valid) {
+        onProgress({
+          stage: 'error',
+          statusLabel: 'تعذر تجهيز الحزمة',
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          error: 'ملف APK تالف أو غير مكتمل، يرجى من المطور إعادة رفع حزمة صالحة.',
+        });
+        return null;
+      }
+      resolvedSha256 = localCheck.sha256 || resolvedSha256;
+      apkCheckInfo = {
+        isBinaryManifest: localCheck.isBinaryManifest,
+        isSignedApk: localCheck.isSignedApk,
+        signatureScheme: localCheck.signatureScheme || app.signatureScheme || null,
+        signerCertSha256: app.signerCertSha256 || null,
+        sha256: resolvedSha256,
+        hostedOnStore: false,
+        externalApkUrl: safeExternalUrl,
+        viaBlob: true,
+      };
+      verified = true;
     }
-    const localCheck = await localVerifyApkBlob(app);
-    if (!localCheck.valid) {
-      onProgress({
-        stage: 'error',
-        statusLabel: 'تعذر تجهيز الحزمة',
-        percent: 0,
-        downloadedBytes: 0,
-        totalBytes: 0,
-        error: 'ملف APK تالف أو غير مكتمل، يرجى من المطور إعادة رفع حزمة صالحة.',
-      });
-      return null;
-    }
-    resolvedSha256 = localCheck.sha256 || resolvedSha256;
-    apkCheckInfo = {
-      isBinaryManifest: localCheck.isBinaryManifest,
-      isSignedApk: localCheck.isSignedApk,
-      signatureScheme: localCheck.signatureScheme || app.signatureScheme || null,
-      signerCertSha256: app.signerCertSha256 || null,
-      sha256: resolvedSha256,
-      hostedOnStore: false,
-      viaBlob: true,
-    };
-    verified = true;
   }
 
   if (!verified || signal?.aborted) {
@@ -397,7 +432,7 @@ export async function prepareApkForInstall(
   let apkBlob: Blob | null = null;
   let directHttpsUrl: string | null = null;
 
-  if (backendOnline) {
+  if (backendOnline && !apkCheckInfo.hostedOnExternal) {
     const versionTag = `${app.versionCode || '1'}-${app.updatedAt || ''}`;
     const installEndpoint = resolveStorePath(
       `api/apps/${encodeURIComponent(app.id)}/install-apk?v=${encodeURIComponent(versionTag)}`
@@ -429,15 +464,70 @@ export async function prepareApkForInstall(
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return null;
+      if (safeExternalUrl) {
+        directHttpsUrl = safeExternalUrl;
+      } else {
+        onProgress({
+          stage: 'error',
+          statusLabel: 'تعذر جلب الحزمة',
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: expectedSizeBytes,
+          error: 'تعذر جلب حزمة APK من خوادم المتجر، يرجى المحاولة مرة أخرى.',
+        });
+        return null;
+      }
+    }
+  } else if (apkCheckInfo.hostedOnExternal && (apkCheckInfo.externalApkUrl || safeExternalUrl)) {
+    const extUrl = apkCheckInfo.externalApkUrl || safeExternalUrl!;
+    directHttpsUrl =
+      backendOnline && !isGitHubReleaseApkUrl(extUrl)
+        ? typeof window !== 'undefined'
+          ? new URL(
+              resolveStorePath(
+                `apps/${encodeURIComponent(app.id)}/download.apk?mode=open`
+              ),
+              window.location.origin
+            ).toString()
+          : extUrl
+        : extUrl;
+
+    if (backendOnline) {
+      const installEndpoint = resolveStorePath(
+        `api/apps/${encodeURIComponent(app.id)}/install-apk`
+      );
+      try {
+        apkBlob = await streamDownloadApkBlob(
+          installEndpoint,
+          expectedSizeBytes,
+          (downloaded, total) => {
+            const pct = total > 0 ? Math.min(96, Math.round(22 + (downloaded / total) * 74)) : 65;
+            onProgress({
+              stage: 'preparing',
+              statusLabel: 'جارٍ تجهيز التطبيق...',
+              percent: pct,
+              downloadedBytes: downloaded,
+              totalBytes: total,
+            });
+          },
+          signal
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return null;
+        // Fallback smoothly to direct HTTPS / Android intent link
+        apkBlob = null;
+        directHttpsUrl = extUrl;
+      }
+    } else {
       onProgress({
-        stage: 'error',
-        statusLabel: 'تعذر جلب الحزمة',
-        percent: 0,
-        downloadedBytes: 0,
+        stage: 'preparing',
+        statusLabel: isGitHubReleaseApkUrl(extUrl)
+          ? 'جارٍ ربط الحزمة من GitHub Releases...'
+          : 'جارٍ تجهيز رابط الحزمة الخارجي...',
+        percent: 96,
+        downloadedBytes: expectedSizeBytes,
         totalBytes: expectedSizeBytes,
-        error: 'تعذر جلب حزمة APK من خوادم المتجر، يرجى المحاولة مرة أخرى.',
       });
-      return null;
     }
   } else {
     const rawBlob = await localBuildOrFetchApkBlob(app);

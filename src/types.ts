@@ -99,8 +99,12 @@ export interface DeveloperSessionUser {
   displayName: string;
   email: string;
   photoURL?: string | null;
-  provider: 'manual' | 'google';
+  provider: 'manual' | 'google' | 'github';
   isAdmin?: boolean;
+  githubLinked?: boolean;
+  githubUsername?: string | null;
+  githubEmail?: string | null;
+  githubAvatarUrl?: string | null;
 }
 
 export interface ExtractedApkInfo {

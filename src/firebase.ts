@@ -39,6 +39,7 @@ import {
   isValidAppId,
   isValidShortCode,
 } from './utils/shareLink.ts';
+import { sanitizePublicHttpsApkUrl } from './utils/urlValidation.ts';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -213,6 +214,7 @@ function mapFirestoreDocToStoreApp(raw: Record<string, unknown>, docId: string):
     signatureScheme: typeof raw.signatureScheme === 'string' ? raw.signatureScheme : undefined,
     signerCertSha256: typeof raw.signerCertSha256 === 'string' ? raw.signerCertSha256 : undefined,
     apkSha256: typeof raw.apkSha256 === 'string' ? raw.apkSha256 : undefined,
+    externalApkUrl: sanitizePublicHttpsApkUrl(raw.externalApkUrl) || undefined,
     permissionsCount: Math.max(0, Math.floor(Number(raw.permissionsCount) || 0)),
     downloads: Math.max(0, Math.floor(Number(raw.downloads) || 0)),
     averageRating: Math.min(5, Math.max(0, Number(raw.averageRating) || 0)),
@@ -684,6 +686,10 @@ export async function cloudPublishOrUpdateApp(
   if (typeof appData.apkSha256 === 'string' && appData.apkSha256) {
     mutableFields.apkSha256 = appData.apkSha256.slice(0, 128);
   }
+  const safeExternalApkUrl = sanitizePublicHttpsApkUrl(appData.externalApkUrl);
+  if (safeExternalApkUrl) {
+    mutableFields.externalApkUrl = safeExternalApkUrl;
+  }
 
   const syncedAppResult: StoreApp = {
     ...appData,
@@ -693,8 +699,8 @@ export async function cloudPublishOrUpdateApp(
     fullDescription: cleanFullDesc,
     iconUrl: safeIconUrl,
     screenshots: safeScreenshots,
-    hostedOnStore: true,
-    externalApkUrl: undefined,
+    hostedOnStore: Boolean(appData.hasCustomApk),
+    externalApkUrl: safeExternalApkUrl || undefined,
     syncedToCloud: true,
     ownerUid: appData.ownerUid || fbUser.uid,
   };
@@ -704,7 +710,7 @@ export async function cloudPublishOrUpdateApp(
 
     if (isUpdate && existingSnap?.exists()) {
       const updatePayload: Record<string, unknown> = { ...mutableFields };
-      if (existingSnap.data()?.externalApkUrl) {
+      if (!safeExternalApkUrl && existingSnap.data()?.externalApkUrl) {
         updatePayload.externalApkUrl = deleteField();
       }
       await updateDoc(ref, updatePayload);

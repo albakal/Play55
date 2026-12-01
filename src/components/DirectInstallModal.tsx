@@ -378,7 +378,11 @@ export function DirectInstallModal({
                   <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-[#016E4D] font-medium">
                     <ShieldCheck className="w-3.5 h-3.5 text-[#01875F] shrink-0" />
                     <span>
-                      حزمة APK موثّقة من خادم المتجر
+                      {artifact.apkCheckInfo.hostedOnExternal
+                        ? artifact.apkCheckInfo.externalApkUrl?.includes('github.com')
+                          ? 'حزمة APK موثّقة ومستضافة عبر GitHub Releases'
+                          : 'حزمة APK جاهزة عبر رابط استضافة خارجية آمن (HTTPS)'
+                        : 'حزمة APK موثّقة من خادم المتجر'}
                       {artifact.apkCheckInfo.isSignedApk
                         ? ` · توقيع رقمي (${artifact.apkCheckInfo.signatureScheme || 'APK'})`
                         : ''}

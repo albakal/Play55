@@ -10,6 +10,8 @@ import {
   Edit3,
   ExternalLink,
   FileArchive,
+  GitBranch,
+  Globe,
   HardDrive,
   History,
   ImagePlus,
@@ -59,7 +61,31 @@ import {
   resolveStorePath,
 } from '../utils/shareLink.ts';
 import { shareShortLinkWithAppImage } from '../utils/shareWithImage.ts';
+import { isGitHubReleaseApkUrl, sanitizePublicHttpsApkUrl } from '../utils/urlValidation.ts';
 import { AppIcon } from './AppIcon.tsx';
+
+interface GithubRepoOption {
+  fullName: string;
+  private: boolean;
+  defaultBranch: string;
+}
+
+interface GithubStatusPayload {
+  oauthConfigured: boolean;
+  patConfigured: boolean;
+  connected: boolean;
+  mode: 'oauth' | 'env-pat' | 'none';
+  targetEmailHint: string;
+  defaultRepo: string;
+  profile: {
+    login: string;
+    name: string;
+    email: string;
+    avatarUrl: string;
+    matchesTargetEmail: boolean;
+    repos: GithubRepoOption[];
+  } | null;
+}
 
 interface UploadStudioViewProps {
   user: DeveloperSessionUser | null;
@@ -164,7 +190,19 @@ export function UploadStudioView({
   const [versionCode, setVersionCode] = useState('');
   const [minAndroid, setMinAndroid] = useState('Android 8.0+');
   const [ageRating, setAgeRating] = useState('+3');
+  const [externalApkUrl, setExternalApkUrl] = useState('');
+  const [externalSizeMB, setExternalSizeMB] = useState('');
+  const [clearExternalApkUrl, setClearExternalApkUrl] = useState(false);
   const [autoSignUnsigned, setAutoSignUnsigned] = useState(true);
+
+  // GitHub Integration state
+  const [githubStatus, setGithubStatus] = useState<GithubStatusPayload | null>(null);
+  const [githubRepo, setGithubRepo] = useState('albakal/Play55');
+  const [autoUploadToGithub, setAutoUploadToGithub] = useState(true);
+  const [githubLoading, setGithubLoading] = useState(false);
+  const [githubUploadingApk, setGithubUploadingApk] = useState(false);
+  const [githubMessage, setGithubMessage] = useState<string | null>(null);
+  const [githubError, setGithubError] = useState<string | null>(null);
 
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -180,6 +218,66 @@ export function UploadStudioView({
   const [copiedCanonicalId, setCopiedCanonicalId] = useState<string | null>(null);
   const [expandedVersionsId, setExpandedVersionsId] = useState<string | null>(null);
   const [sharedStatus, setSharedStatus] = useState<{ id: string; text: string } | null>(null);
+
+  const loadGithubStatus = async () => {
+    if (!user || !serverOnline) return;
+    try {
+      const token = await getAuthToken();
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(resolveStorePath('api/github/status'), {
+        credentials: 'include',
+        headers,
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as GithubStatusPayload;
+        setGithubStatus(data);
+        if (data.defaultRepo) {
+          setGithubRepo((prev) => prev || data.defaultRepo);
+        }
+      }
+    } catch {
+      // Static mode or offline server
+    }
+  };
+
+  useEffect(() => {
+    if (user && serverOnline) {
+      void loadGithubStatus();
+    }
+  }, [user?.uid, serverOnline]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (typeof event.data !== 'object' || !event.data) return;
+      const origin = event.origin || '';
+      const isTrustedOrigin =
+        origin === window.location.origin ||
+        /^https:\/\/[a-z0-9.-]+\.(?:run\.app|github\.io)$/i.test(origin) ||
+        /^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/i.test(origin);
+      if (!isTrustedOrigin) return;
+
+      const msg = event.data as {
+        type?: string;
+        profile?: GithubStatusPayload['profile'];
+        error?: string;
+      };
+      if (msg.type === 'GITHUB_OAUTH_SUCCESS') {
+        setGithubError(null);
+        setGithubMessage(
+          msg.profile?.login
+            ? `تم ربط حساب GitHub (@${msg.profile.login}) بالمتجر بنجاح.`
+            : 'تم ربط حساب GitHub بالمتجر بنجاح.'
+        );
+        void loadGithubStatus();
+      } else if (msg.type === 'GITHUB_OAUTH_ERROR') {
+        setGithubError(msg.error || 'تعذر إتمام ربط حساب GitHub.');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [user?.uid, serverOnline]);
 
   useEffect(() => {
     if (user?.displayName && !developer.trim() && !editingApp) {
@@ -210,6 +308,9 @@ export function UploadStudioView({
       setVersionCode(editingApp.versionCode);
       setMinAndroid(editingApp.minAndroid);
       setAgeRating(editingApp.ageRating);
+      setExternalApkUrl(editingApp.externalApkUrl || '');
+      setExternalSizeMB(editingApp.sizeMB ? String(editingApp.sizeMB) : '');
+      setClearExternalApkUrl(false);
     }
   }, [editingApp]);
 
@@ -293,6 +394,127 @@ export function UploadStudioView({
     setVersionCode('');
     setMinAndroid('Android 8.0+');
     setAgeRating('+3');
+    setExternalApkUrl('');
+    setExternalSizeMB('');
+    setClearExternalApkUrl(false);
+  };
+
+  const handleConnectGithub = async () => {
+    setGithubError(null);
+    setGithubMessage(null);
+    if (!serverOnline) {
+      setGithubError(
+        'ربط GitHub المباشر عبر OAuth يتطلب تشغيل خادم المتجر الكامل، أو يمكنك وضع رابط ملف APK من GitHub Releases مباشرة في خانة الاستضافة الخارجية أدناه.'
+      );
+      return;
+    }
+    setGithubLoading(true);
+    try {
+      const token = await getAuthToken();
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(
+        resolveStorePath(`api/github/auth/url?origin=${encodeURIComponent(window.location.origin)}`),
+        { credentials: 'include', headers }
+      );
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        setGithubError(
+          data.error || 'تعذر بدء ربط حساب GitHub؛ تأكد من ضبط بيانات تطبيق GitHub OAuth في الخادم.'
+        );
+        return;
+      }
+      const popup = window.open(data.url, 'omran_github_oauth', 'width=620,height=720');
+      if (!popup) {
+        setGithubError('يرجى السماح بفتح النوافذ المنبثقة لإتمام ربط حساب GitHub.');
+      }
+    } catch {
+      setGithubError('تعذر الاتصال بالخادم لبدء ربط GitHub.');
+    } finally {
+      setGithubLoading(false);
+    }
+  };
+
+  const handleDisconnectGithub = async () => {
+    setGithubLoading(true);
+    try {
+      const token = await getAuthToken();
+      const headers: Record<string, string> = { 'X-Requested-With': 'OmranPlayStore' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      await fetch(resolveStorePath('api/github/logout'), {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      });
+      setGithubMessage('تم فصل ربط حساب GitHub.');
+      await loadGithubStatus();
+    } catch {
+      // Ignore network errors
+    } finally {
+      setGithubLoading(false);
+    }
+  };
+
+  const uploadApkToGithubNow = async (
+    fileToUpload: File,
+    idToken: string | null
+  ): Promise<{ assetDownloadUrl: string; releaseUrl: string; sizeMB: number; sha256: string } | null> => {
+    setGithubError(null);
+    setGithubUploadingApk(true);
+    try {
+      const ghForm = new FormData();
+      ghForm.append('apk', fileToUpload);
+      ghForm.append('repo', githubRepo.trim() || githubStatus?.defaultRepo || 'albakal/Play55');
+      ghForm.append(
+        'packageName',
+        packageName.trim() || extracted?.packageName || editingApp?.packageName || 'com.app.android'
+      );
+      ghForm.append(
+        'versionName',
+        versionName.trim() || extracted?.versionName || editingApp?.versionName || '1.0.0'
+      );
+      ghForm.append('appName', name.trim() || extracted?.appLabel || 'App');
+      ghForm.append('whatsNew', whatsNew.trim());
+      ghForm.append('autoSignUnsigned', autoSignUnsigned ? 'true' : 'false');
+
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'OmranPlayStore',
+      };
+      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+
+      const res = await fetch(resolveStorePath('api/github/upload-apk'), {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: ghForm,
+      });
+      const payload = (await res.json()) as {
+        ok?: boolean;
+        assetDownloadUrl?: string;
+        releaseUrl?: string;
+        sizeMB?: number;
+        sha256?: string;
+        error?: string;
+      };
+      if (!res.ok || !payload.assetDownloadUrl) {
+        setGithubError(payload.error || 'تعذر رفع ملف APK إلى GitHub Releases.');
+        return null;
+      }
+      setExternalApkUrl(payload.assetDownloadUrl);
+      setClearExternalApkUrl(false);
+      setGithubMessage(`تم رفع الحزمة على GitHub Releases بنجاح وتعبئة الرابط المباشر.`);
+      return {
+        assetDownloadUrl: payload.assetDownloadUrl,
+        releaseUrl: payload.releaseUrl || '',
+        sizeMB: payload.sizeMB || 1,
+        sha256: payload.sha256 || '',
+      };
+    } catch {
+      setGithubError('تعذر الاتصال بالخادم أثناء رفع الملف إلى GitHub Releases.');
+      return null;
+    } finally {
+      setGithubUploadingApk(false);
+    }
   };
 
   const processApkFile = async (file: File) => {
@@ -421,9 +643,15 @@ export function UploadStudioView({
     }
 
     const isUpdate = Boolean(editingApp);
+    const trimmedExternalUrl = externalApkUrl.trim();
+    const safeExternalUrl = trimmedExternalUrl ? sanitizePublicHttpsApkUrl(trimmedExternalUrl) : null;
 
-    if (!isUpdate && !apkFile) {
-      setError('يرجى رفع ملف التطبيق بصيغة APK أولاً.');
+    if (trimmedExternalUrl && !safeExternalUrl) {
+      setError('رابط الاستضافة الخارجية غير صالح؛ يجب أن يبدأ بـ https:// ويكون نطاقاً عاماً مباشراً.');
+      return;
+    }
+    if (!isUpdate && !apkFile && !safeExternalUrl) {
+      setError('يرجى رفع ملف APK أو إدخال رابط استضافة خارجية مباشر (HTTPS) أولاً.');
       return;
     }
     if (apkFile && extracted && !extracted.isValidZipApk) {
@@ -446,9 +674,27 @@ export function UploadStudioView({
       idToken = null;
     }
 
+    let resolvedExternalUrl = safeExternalUrl || '';
+    if (apkFile && !resolvedExternalUrl && serverOnline && githubStatus?.connected && autoUploadToGithub) {
+      const ghUpload = await uploadApkToGithubNow(apkFile, idToken);
+      if (ghUpload?.assetDownloadUrl) {
+        resolvedExternalUrl = ghUpload.assetDownloadUrl;
+      }
+    }
+
+    const parsedManualSize = Number(externalSizeMB);
+    const effectiveSizeMB =
+      extracted?.sizeMB ||
+      (Number.isFinite(parsedManualSize) && parsedManualSize > 0 ? parsedManualSize : editingApp?.sizeMB || 1);
+
     const formData = new FormData();
     if (apkFile) {
       formData.append('apk', apkFile);
+    }
+    if (resolvedExternalUrl) {
+      formData.append('externalApkUrl', resolvedExternalUrl);
+    } else if (clearExternalApkUrl) {
+      formData.append('clearExternalApkUrl', 'true');
     }
 
     if (customIconFile) {
@@ -482,9 +728,12 @@ export function UploadStudioView({
     formData.append('minAndroid', minAndroid.trim() || editingApp?.minAndroid || 'Android 8.0+');
     formData.append('ageRating', ageRating);
     formData.append('autoSignUnsigned', autoSignUnsigned ? 'true' : 'false');
+    formData.append('sizeMB', String(effectiveSizeMB));
     if (extracted) {
-      formData.append('sizeMB', String(extracted.sizeMB || 1));
       formData.append('permissionsCount', String(extracted.permissionsCount || 0));
+      if (extracted.apkSha256) {
+        formData.append('apkSha256', extracted.apkSha256);
+      }
     }
 
     setUploading(true);
@@ -707,6 +956,8 @@ export function UploadStudioView({
           ? await localUpdateApp({
               existingApp: editingApp,
               apkFile,
+              externalApkUrl: resolvedExternalUrl || undefined,
+              clearExternalApkUrl,
               iconSource: iconBlob,
               screenshots: screenshots.map((s) => s.file),
               name: name.trim(),
@@ -720,7 +971,7 @@ export function UploadStudioView({
               versionCode: versionCode.trim() || extracted?.versionCode || editingApp.versionCode,
               minAndroid: minAndroid.trim() || editingApp.minAndroid,
               ageRating,
-              sizeMB: extracted?.sizeMB,
+              sizeMB: effectiveSizeMB,
               isBinaryManifest: extracted?.isBinaryManifest,
               isSignedApk: extracted?.isSignedApk,
               signatureScheme: extracted?.signatureScheme,
@@ -729,7 +980,8 @@ export function UploadStudioView({
               owner: user,
             })
           : await localPublishApp({
-              apkFile: apkFile!,
+              apkFile,
+              externalApkUrl: resolvedExternalUrl || undefined,
               iconSource: iconBlob,
               screenshots: screenshots.map((s) => s.file),
               name: name.trim(),
@@ -743,7 +995,7 @@ export function UploadStudioView({
               versionCode: versionCode.trim() || extracted?.versionCode || '1',
               minAndroid: minAndroid.trim() || 'Android 8.0+',
               ageRating,
-              sizeMB: extracted?.sizeMB || 1,
+              sizeMB: effectiveSizeMB,
               isBinaryManifest: extracted?.isBinaryManifest,
               isSignedApk: extracted?.isSignedApk,
               signatureScheme: extracted?.signatureScheme,
@@ -1099,6 +1351,147 @@ export function UploadStudioView({
         </button>
       </div>
 
+      {/* GitHub Integration & Direct Releases Hosting Card */}
+      <section className="p-5 bg-white border border-[#E8EAED] rounded-2xl space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[#202124] text-white flex items-center justify-center shrink-0">
+              <GitBranch className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-sm sm:text-base font-bold text-[#202124]">
+                  ربط حساب GitHub لاستضافة ملفات APK
+                </h2>
+                {githubStatus?.connected ? (
+                  <span className="text-[11px] font-semibold bg-[#E6F4EA] text-[#01875F] px-2 py-0.5 rounded-md">
+                    متصل بـ @{githubStatus.profile?.login}
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-semibold bg-[#F1F3F4] text-[#5F6368] px-2 py-0.5 rounded-md">
+                    غير مربوط
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-[#5F6368] leading-relaxed">
+                حساب GitHub المخصص للمتجر:{' '}
+                <span className="font-mono text-[#202124]" dir="ltr">
+                  omranyehya210@gmail.com
+                </span>
+                {' · '}
+                المستودع الافتراضي:{' '}
+                <span className="font-mono text-[#202124]" dir="ltr">
+                  {githubRepo}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {githubStatus?.connected ? (
+              <button
+                type="button"
+                disabled={githubLoading}
+                onClick={() => void handleDisconnectGithub()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#5F6368] hover:text-red-600 bg-[#F8F9FA] border border-[#DADCE0] rounded-xl transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>فصل ربط GitHub</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={githubLoading}
+                onClick={() => void handleConnectGithub()}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#202124] hover:bg-[#3C4043] disabled:opacity-60 rounded-xl transition-colors"
+              >
+                <GitBranch className="w-3.5 h-3.5" />
+                <span>
+                  {githubLoading
+                    ? 'جاري الفتح...'
+                    : 'ربط GitHub (omranyehya210@gmail.com)'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {githubStatus?.connected && (
+          <div className="p-3.5 bg-[#F8F9FA] border border-[#E8EAED] rounded-xl grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+            <div>
+              <label htmlFor="github-repo-input" className="block text-[11px] font-semibold text-[#3C4043] mb-1">
+                مستودع GitHub لرفع حزم APK (Releases)
+              </label>
+              {githubStatus.profile?.repos && githubStatus.profile.repos.length > 0 ? (
+                <select
+                  id="github-repo-input"
+                  dir="ltr"
+                  value={githubRepo}
+                  onChange={(e) => setGithubRepo(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono bg-white border border-[#DADCE0] rounded-lg focus:outline-none focus:border-[#01875F]"
+                >
+                  {!githubStatus.profile.repos.some((r) => r.fullName === githubRepo) && (
+                    <option value={githubRepo}>{githubRepo}</option>
+                  )}
+                  {githubStatus.profile.repos.map((r) => (
+                    <option key={r.fullName} value={r.fullName}>
+                      {r.fullName}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="github-repo-input"
+                  type="text"
+                  dir="ltr"
+                  value={githubRepo}
+                  onChange={(e) => setGithubRepo(e.target.value)}
+                  placeholder="albakal/Play55"
+                  className="w-full px-3 py-2 text-xs font-mono bg-white border border-[#DADCE0] rounded-lg focus:outline-none focus:border-[#01875F]"
+                />
+              )}
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-[#3C4043] cursor-pointer pt-2 md:pt-4">
+              <input
+                type="checkbox"
+                checked={autoUploadToGithub}
+                onChange={(e) => setAutoUploadToGithub(e.target.checked)}
+                className="mt-0.5 accent-[#01875F]"
+              />
+              <span>
+                رفع ملف APK تلقائياً إلى <strong>GitHub Releases</strong> وتوليد رابط استضافة مباشر يعمل على جميع الأجهزة.
+              </span>
+            </label>
+          </div>
+        )}
+
+        {githubMessage && (
+          <div className="p-3 bg-[#E6F4EA] border border-[#01875F]/25 rounded-xl text-xs text-[#016E4D] font-medium flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{githubMessage}</span>
+          </div>
+        )}
+
+        {githubError && (
+          <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 space-y-1.5">
+            <p className="font-medium">{githubError}</p>
+            <p className="text-[11px] text-amber-700">
+              يمكنك دائماً رفع ملف APK داخل{' '}
+              <a
+                href={`https://github.com/${githubRepo}/releases/new`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold"
+              >
+                GitHub Releases ({githubRepo})
+              </a>{' '}
+              ولصق رابط الملف في خانة الاستضافة الخارجية أدناه فوراً دون انتظار.
+            </p>
+          </div>
+        )}
+      </section>
+
       {/* Post-Publish / Post-Update Store Link Banner */}
       {lastSavedBanner && (
         <section className="p-5 bg-[#E6F4EA] border border-[#01875F]/30 rounded-2xl space-y-3">
@@ -1312,7 +1705,11 @@ export function UploadStudioView({
                           >
                             <HardDrive className="w-3 h-3" />
                             <span>
-                              {isHostedServer
+                              {item.externalApkUrl && isGitHubReleaseApkUrl(item.externalApkUrl)
+                                ? 'مستضاف عبر GitHub Releases'
+                                : item.externalApkUrl
+                                ? 'استضافة خارجية مباشرة (HTTPS)'
+                                : isHostedServer
                                 ? 'مستضاف على خوادم المتجر'
                                 : item.syncedToCloud
                                 ? 'متزامن سحابياً'
@@ -1731,6 +2128,104 @@ export function UploadStudioView({
               </div>
             </div>
           )}
+
+          {/* External APK Hosting URL Field (HTTPS Direct Link or GitHub Releases) */}
+          <div className="p-4 sm:p-5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="external-apk-url" className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#202124]">
+                <Globe className="w-4 h-4 text-[#01875F] shrink-0" />
+                <span>رابط استضافة خارجية مباشر لملف APK (اختياري أو بديل عن الرفع المباشر)</span>
+              </label>
+
+              {apkFile && serverOnline && githubStatus?.connected && (
+                <button
+                  type="button"
+                  disabled={githubUploadingApk}
+                  onClick={async () => {
+                    const token = await getAuthToken().catch(() => null);
+                    await uploadApkToGithubNow(apkFile, token);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-white bg-[#202124] hover:bg-[#3C4043] disabled:opacity-60 rounded-lg transition-colors"
+                >
+                  <GitBranch className="w-3.5 h-3.5" />
+                  <span>
+                    {githubUploadingApk ? 'جاري الرفع إلى GitHub...' : 'رفع APK الآن إلى GitHub Releases'}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                id="external-apk-url"
+                type="url"
+                dir="ltr"
+                maxLength={500}
+                value={externalApkUrl}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setExternalApkUrl(val);
+                  if (val.trim()) setClearExternalApkUrl(false);
+                }}
+                placeholder="https://github.com/albakal/Play55/releases/download/v1.0.0/app.apk"
+                className="flex-1 px-3.5 py-2.5 text-xs sm:text-sm font-mono bg-white border border-[#DADCE0] rounded-xl focus:outline-none focus:border-[#01875F]"
+              />
+              {!apkFile && (
+                <div className="sm:w-36">
+                  <input
+                    type="number"
+                    min="0.1"
+                    max="2048"
+                    step="0.1"
+                    dir="ltr"
+                    value={externalSizeMB}
+                    onChange={(e) => setExternalSizeMB(e.target.value)}
+                    placeholder="الحجم (MB)"
+                    aria-label="حجم التطبيق بالميجابايت"
+                    className="w-full px-3 py-2.5 text-xs sm:text-sm bg-white border border-[#DADCE0] rounded-xl focus:outline-none focus:border-[#01875F]"
+                  />
+                </div>
+              )}
+              {(externalApkUrl || editingApp?.externalApkUrl) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExternalApkUrl('');
+                    setClearExternalApkUrl(true);
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium text-[#5F6368] hover:text-red-600 bg-white border border-[#DADCE0] rounded-xl transition-colors shrink-0"
+                >
+                  إزالة الرابط
+                </button>
+              )}
+            </div>
+
+            {externalApkUrl.trim() ? (
+              sanitizePublicHttpsApkUrl(externalApkUrl) ? (
+                <p className="text-[11px] font-medium text-[#01875F] flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {isGitHubReleaseApkUrl(externalApkUrl)
+                      ? 'رابط GitHub Releases صالح وجاهز للتثبيت المباشر على أي جهاز عبر المتجر.'
+                      : 'رابط الاستضافة الخارجية صالح (HTTPS) وجاهز للتثبيت المباشر على جميع الأجهزة.'}
+                  </span>
+                </p>
+              ) : (
+                <p className="text-[11px] font-medium text-amber-700 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>يجب أن يبدأ رابط الاستضافة الخارجية بـ https:// ولا يحتوي على مسافات أو عناوين محلية.</span>
+                </p>
+              )
+            ) : (
+              <p className="text-[11px] text-[#5F6368] leading-relaxed">
+                يمكنك لصق رابط تنزيل APK مباشر من{' '}
+                <span className="font-mono" dir="ltr">
+                  GitHub Releases
+                </span>{' '}
+                أو أي استضافة HTTPS خارجية (أو رفع ملف APK من الأعلى لاستخراج الأيقونة والبيانات وربطه معاً).
+              </p>
+            )}
+          </div>
         </section>
 
         {/* Step 2: Promotional & Visual Guide Screenshots */}
