@@ -61,9 +61,12 @@ import {
   decodeSharedAppSnapshotAsync,
   extractAppIdFromLocation,
   extractShortCodeFromLocation,
+  extractTabFromLocation,
   FALLBACK_APP_IDS,
   generateShortCodeForAppId,
   getAppBasePathname,
+  hasEmbeddedSnapshotInHash,
+  hasInstallIntentInLocation,
   isGloballyHostedShareTarget,
   resolveStorePath,
 } from './utils/shareLink.ts';
@@ -97,7 +100,17 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [serverOnline, setServerOnline] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('apps');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    if (
+      !extractAppIdFromLocation() &&
+      !extractShortCodeFromLocation() &&
+      !hasEmbeddedSnapshotInHash() &&
+      extractTabFromLocation() === 'upload'
+    ) {
+      return 'upload';
+    }
+    return 'apps';
+  });
   const [selectedCategory, setSelectedCategory] = useState<'الكل' | AppCategory>('الكل');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -107,6 +120,10 @@ export default function App() {
   const [pendingShortCode, setPendingShortCode] = useState<string | null>(() =>
     extractAppIdFromLocation() ? null : extractShortCodeFromLocation()
   );
+  const [pendingSnapshotRoute, setPendingSnapshotRoute] = useState<boolean>(() =>
+    !extractAppIdFromLocation() && !extractShortCodeFromLocation() && hasEmbeddedSnapshotInHash()
+  );
+  const autoInstallTriggeredRef = useRef(false);
   const [detailData, setDetailData] = useState<AppDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -594,9 +611,10 @@ export default function App() {
         if (appId) {
           url.searchParams.delete('app');
           url.searchParams.delete('s');
+          url.searchParams.delete('tab');
           if (serverOnline) {
-            const cleanBase = basePath === '/' ? '' : basePath.replace(/\/$/, '');
-            url.pathname = `${cleanBase}/apps/${encodeURIComponent(appId)}`;
+            const cleanBase = basePath === '/' ? '' : pathnameWithBase(basePath, appId);
+            url.pathname = cleanBase;
           } else {
             url.pathname = basePath;
             url.searchParams.set('app', appId);
@@ -608,6 +626,8 @@ export default function App() {
           url.pathname = basePath;
           url.searchParams.delete('app');
           url.searchParams.delete('s');
+          url.searchParams.delete('install');
+          url.searchParams.delete('tab');
           if (
             url.hash.startsWith('#p55=') ||
             url.hash.startsWith('#p55z=') ||
@@ -623,6 +643,11 @@ export default function App() {
     },
     [serverOnline]
   );
+
+  function pathnameWithBase(basePath: string, appId: string): string {
+    const cleanBase = basePath === '/' ? '' : basePath.replace(/\/$/, '');
+    return `${cleanBase}/apps/${encodeURIComponent(appId)}`;
+  }
 
   const applyLocalDetailOverlay = useCallback(
     async (detail: AppDetailResponse): Promise<AppDetailResponse> => {
@@ -676,6 +701,7 @@ export default function App() {
   const openAppDetail = useCallback(
     async (appId: string, pushHistory = true) => {
       setPendingShortCode(null);
+      setPendingSnapshotRoute(false);
       setSelectedAppId(appId);
       selectedAppIdRef.current = appId;
       setDetailError(null);
@@ -689,6 +715,13 @@ export default function App() {
         }
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
+
+      const maybeAutoInstall = (app: StoreApp) => {
+        if (!autoInstallTriggeredRef.current && hasInstallIntentInLocation()) {
+          autoInstallTriggeredRef.current = true;
+          setActiveInstallApp(app);
+        }
+      };
 
       const hasHashSnapshot =
         typeof window !== 'undefined' &&
@@ -713,12 +746,12 @@ export default function App() {
         }
 
         const cloudFetchPromise = cloudGetAppDetail(appId).catch(() => null);
-        const cloudDetail = hasHashSnapshot
-          ? await Promise.race([
-              cloudFetchPromise,
-              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 3500)),
-            ])
-          : await cloudFetchPromise;
+        const cloudDetail = await Promise.race([
+          cloudFetchPromise,
+          new Promise<null>((resolve) =>
+            window.setTimeout(() => resolve(null), hasHashSnapshot ? 3500 : 7500)
+          ),
+        ]);
 
         if (backendDetail && cloudDetail) {
           const [mergedApp] = mergeAppLists(
@@ -734,12 +767,14 @@ export default function App() {
             reviews: mergedReviews,
           });
           setDetailData(finalDetail);
+          maybeAutoInstall(finalDetail.app);
           return;
         }
 
         if (cloudDetail) {
           const finalDetail = await applyLocalDetailOverlay(cloudDetail);
           setDetailData(finalDetail);
+          maybeAutoInstall(finalDetail.app);
           return;
         }
 
@@ -755,6 +790,7 @@ export default function App() {
             reviews: backendDetail.reviews,
           });
           setDetailData(finalDetail);
+          maybeAutoInstall(finalDetail.app);
           void syncBrowserAddressBarForApp(finalDetail.app, effectiveServerOnline);
           return;
         }
@@ -763,6 +799,7 @@ export default function App() {
         if (localDetail) {
           const finalDetail = await applyLocalDetailOverlay(localDetail);
           setDetailData(finalDetail);
+          maybeAutoInstall(finalDetail.app);
           void syncBrowserAddressBarForApp(finalDetail.app, effectiveServerOnline);
           return;
         }
@@ -774,6 +811,7 @@ export default function App() {
         if (snapshotApp) {
           const finalDetail = await applyLocalDetailOverlay({ app: snapshotApp, reviews: [] });
           setDetailData(finalDetail);
+          maybeAutoInstall(finalDetail.app);
           return;
         }
 
@@ -788,9 +826,17 @@ export default function App() {
 
   const openShortCodeDetail = useCallback(
     async (shortCode: string) => {
+      setPendingSnapshotRoute(false);
       setDetailError(null);
       setLoadingDetail(true);
       window.scrollTo({ top: 0, behavior: 'smooth' });
+
+      const maybeAutoInstall = (app: StoreApp) => {
+        if (!autoInstallTriggeredRef.current && hasInstallIntentInLocation()) {
+          autoInstallTriggeredRef.current = true;
+          setActiveInstallApp(app);
+        }
+      };
 
       try {
         // 1. Try Express backend short-link resolver (/api/short-links/:code)
@@ -809,12 +855,12 @@ export default function App() {
             if (data.app) {
               setSelectedAppId(data.app.id);
               setPendingShortCode(null);
-              setDetailData(
-                await applyLocalDetailOverlay({
-                  app: { ...data.app, serverSynced: true },
-                  reviews: data.reviews || [],
-                })
-              );
+              const overlaid = await applyLocalDetailOverlay({
+                app: { ...data.app, serverSynced: true },
+                reviews: data.reviews || [],
+              });
+              setDetailData(overlaid);
+              maybeAutoInstall(overlaid.app);
               return;
             }
             if (data.shortLink?.appId) {
@@ -827,18 +873,34 @@ export default function App() {
         }
 
         // 2. Try Firestore /shortLinks/{code} -> full /apps/{appId} (with image preview fallback)
-        const cloudResolved = await cloudResolveShortLink(shortCode).catch(() => null);
+        const hasHashSnapshot =
+          typeof window !== 'undefined' &&
+          (window.location.hash.includes('p55=') || window.location.hash.includes('p55z='));
+        const cloudResolved = await Promise.race([
+          cloudResolveShortLink(shortCode).catch(() => null),
+          new Promise<null>((resolve) =>
+            window.setTimeout(() => resolve(null), hasHashSnapshot ? 3500 : 7500)
+          ),
+        ]);
         if (cloudResolved) {
           setSelectedAppId(cloudResolved.record.appId);
           setPendingShortCode(null);
-          const fullDetail = await cloudGetAppDetail(cloudResolved.record.appId).catch(() => null);
+          const fullDetail = await Promise.race([
+            cloudGetAppDetail(cloudResolved.record.appId).catch(() => null),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 6000)),
+          ]);
           if (fullDetail) {
-            setDetailData(await applyLocalDetailOverlay(fullDetail));
+            const overlaid = await applyLocalDetailOverlay(fullDetail);
+            setDetailData(overlaid);
+            maybeAutoInstall(overlaid.app);
             return;
           }
-          setDetailData(
-            await applyLocalDetailOverlay({ app: cloudResolved.previewApp, reviews: [] })
-          );
+          const previewOverlaid = await applyLocalDetailOverlay({
+            app: cloudResolved.previewApp,
+            reviews: [],
+          });
+          setDetailData(previewOverlaid);
+          maybeAutoInstall(previewOverlaid.app);
           return;
         }
 
@@ -858,7 +920,9 @@ export default function App() {
         if (snapshotApp) {
           setSelectedAppId(snapshotApp.id);
           setPendingShortCode(null);
-          setDetailData(await applyLocalDetailOverlay({ app: snapshotApp, reviews: [] }));
+          const snapOverlaid = await applyLocalDetailOverlay({ app: snapshotApp, reviews: [] });
+          setDetailData(snapOverlaid);
+          maybeAutoInstall(snapOverlaid.app);
           return;
         }
 
@@ -871,23 +935,47 @@ export default function App() {
     [applyLocalDetailOverlay, mergeAppLists, openAppDetail]
   );
 
+  const openEmbeddedSnapshotDetail = useCallback(async () => {
+    setDetailError(null);
+    setLoadingDetail(true);
+    try {
+      const snapshotApp = await decodeSharedAppSnapshotAsync();
+      if (snapshotApp) {
+        setSelectedAppId(snapshotApp.id);
+        selectedAppIdRef.current = snapshotApp.id;
+        setPendingSnapshotRoute(false);
+        await openAppDetail(snapshotApp.id, false);
+        return;
+      }
+      setPendingSnapshotRoute(false);
+      setLoadingDetail(false);
+    } catch {
+      setPendingSnapshotRoute(false);
+      setLoadingDetail(false);
+    }
+  }, [openAppDetail]);
+
   useEffect(() => {
     if (selectedAppId && !detailData && !detailError) {
       void openAppDetail(selectedAppId, false);
     } else if (!selectedAppId && pendingShortCode && !detailData && !detailError) {
       void openShortCodeDetail(pendingShortCode);
+    } else if (!selectedAppId && !pendingShortCode && pendingSnapshotRoute && !detailData && !detailError) {
+      void openEmbeddedSnapshotDetail();
     }
   }, [
     selectedAppId,
     pendingShortCode,
+    pendingSnapshotRoute,
     detailData,
     detailError,
     openAppDetail,
     openShortCodeDetail,
+    openEmbeddedSnapshotDetail,
   ]);
 
   useEffect(() => {
-    const onPopState = () => {
+    const syncRouteFromLocation = () => {
       const appParam = extractAppIdFromLocation();
       const shortParam = extractShortCodeFromLocation();
       if (appParam) {
@@ -898,27 +986,51 @@ export default function App() {
         setSelectedAppId(null);
         setPendingShortCode(shortParam);
         void openShortCodeDetail(shortParam);
+      } else if (hasEmbeddedSnapshotInHash()) {
+        setActiveTab('apps');
+        setSelectedAppId(null);
+        setPendingShortCode(null);
+        setPendingSnapshotRoute(true);
+        void openEmbeddedSnapshotDetail();
+      } else if (extractTabFromLocation() === 'upload') {
+        setPendingSnapshotRoute(false);
+        setPendingShortCode(null);
+        setSelectedAppId(null);
+        setDetailData(null);
+        setDetailError(null);
+        setActiveTab('upload');
       } else {
+        setPendingSnapshotRoute(false);
         setPendingShortCode(null);
         setSelectedAppId(null);
         setDetailData(null);
         setDetailError(null);
       }
     };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, [openAppDetail, openShortCodeDetail]);
+    window.addEventListener('popstate', syncRouteFromLocation);
+    window.addEventListener('hashchange', syncRouteFromLocation);
+    return () => {
+      window.removeEventListener('popstate', syncRouteFromLocation);
+      window.removeEventListener('hashchange', syncRouteFromLocation);
+    };
+  }, [openAppDetail, openEmbeddedSnapshotDetail, openShortCodeDetail]);
 
   const handleSelectTab = (tab: NavTab) => {
     setActiveTab(tab);
     if (tab !== 'upload') {
       setEditingApp(null);
     }
+    setPendingSnapshotRoute(false);
     setPendingShortCode(null);
     setSelectedAppId(null);
     setDetailData(null);
     setDetailError(null);
-    if (extractAppIdFromLocation() || extractShortCodeFromLocation()) {
+    if (
+      extractAppIdFromLocation() ||
+      extractShortCodeFromLocation() ||
+      hasEmbeddedSnapshotInHash() ||
+      extractTabFromLocation()
+    ) {
       syncAppQueryUrl(null);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1041,7 +1153,7 @@ export default function App() {
             onAppSaved={handleAppSaved}
             onAppDeleted={handleAppDeleted}
           />
-        ) : selectedAppId || pendingShortCode ? (
+        ) : selectedAppId || pendingShortCode || pendingSnapshotRoute ? (
           detailError ? (
             <div className="max-w-xl mx-auto px-4 sm:px-6 lg:px-8 py-20 text-center space-y-4">
               <p className="text-base font-bold text-[#202124]">{detailError}</p>

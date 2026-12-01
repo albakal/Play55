@@ -62,7 +62,10 @@ export function extractAppIdFromLocation(href?: string): string | null {
     const queryId = cleanExtractedAppId(url.searchParams.get('app'));
     if (queryId) return queryId;
 
-    const pathMatch = /(?:^|\/)(?:apps|app)\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(url.pathname);
+    const pathMatch =
+      /(?:^|\/)(?:apps|app)\/([a-zA-Z0-9_-]{1,128})(?:\/(?:install|download(?:\.apk)?))?\/?$/i.exec(
+        url.pathname
+      );
     if (pathMatch?.[1] && isValidAppId(pathMatch[1])) {
       return pathMatch[1];
     }
@@ -76,7 +79,10 @@ export function extractAppIdFromLocation(href?: string): string | null {
       if (fromHashPath) return fromHashPath;
     }
 
-    const hashPathMatch = /^\/?(?:apps|app)\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(hash);
+    const hashPathMatch =
+      /^\/?(?:apps|app)\/([a-zA-Z0-9_-]{1,128})(?:\/(?:install|download(?:\.apk)?))?\/?$/i.exec(
+        hash
+      );
     if (hashPathMatch?.[1] && isValidAppId(hashPathMatch[1])) {
       return hashPathMatch[1];
     }
@@ -102,7 +108,10 @@ export function extractShortCodeFromLocation(href?: string): string | null {
     const queryShort = cleanExtractedShortCode(url.searchParams.get('s'));
     if (queryShort) return queryShort;
 
-    const pathMatch = /(?:^|\/)s\/([a-zA-Z0-9_-]{4,32})\/?$/.exec(url.pathname);
+    const pathMatch =
+      /(?:^|\/)s\/([a-zA-Z0-9_-]{4,32})(?:\/(?:install|download(?:\.apk)?))?\/?$/i.exec(
+        url.pathname
+      );
     if (pathMatch?.[1] && isValidShortCode(pathMatch[1])) {
       return pathMatch[1];
     }
@@ -114,7 +123,8 @@ export function extractShortCodeFromLocation(href?: string): string | null {
         const fromHp = cleanExtractedShortCode(hp.get('s'));
         if (fromHp) return fromHp;
       }
-      const hashPathMatch = /^\/?s\/([a-zA-Z0-9_-]{4,32})\/?$/.exec(hash);
+      const hashPathMatch =
+        /^\/?s\/([a-zA-Z0-9_-]{4,32})(?:\/(?:install|download(?:\.apk)?))?\/?$/i.exec(hash);
       if (hashPathMatch?.[1]) return hashPathMatch[1];
     }
 
@@ -124,9 +134,60 @@ export function extractShortCodeFromLocation(href?: string): string | null {
   }
 }
 
+export function extractTabFromLocation(href?: string): 'upload' | null {
+  try {
+    const rawHref = href ?? (typeof window !== 'undefined' ? window.location.href : '');
+    if (!rawHref) return null;
+    const url = new URL(rawHref, 'https://omran-play-store.local');
+    const tabParam = (url.searchParams.get('tab') || '').trim().toLowerCase();
+    if (tabParam === 'upload' || tabParam === 'studio' || tabParam === 'dashboard') {
+      return 'upload';
+    }
+    if (/(?:^|\/)(?:upload|studio|dashboard)\/?$/i.test(url.pathname)) {
+      return 'upload';
+    }
+    const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
+    if (/^\/?(?:upload|studio|dashboard)\/?$/i.test(hash)) {
+      return 'upload';
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasInstallIntentInLocation(href?: string): boolean {
+  try {
+    const rawHref = href ?? (typeof window !== 'undefined' ? window.location.href : '');
+    if (!rawHref) return false;
+    const url = new URL(rawHref, 'https://omran-play-store.local');
+    if (url.searchParams.get('install') === '1' || url.searchParams.get('install') === 'true') {
+      return true;
+    }
+    return /\/(?:install|download(?:\.apk)?)\/?$/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function hasEmbeddedSnapshotInHash(href?: string): boolean {
+  try {
+    const rawHref = href ?? (typeof window !== 'undefined' ? window.location.href : '');
+    if (!rawHref) return false;
+    const url = new URL(rawHref, 'https://omran-play-store.local');
+    const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
+    return /(?:^|[&/?])(?:p55|p55z)=[A-Za-z0-9_-]+/.test(hash);
+  } catch {
+    return false;
+  }
+}
+
 export function getAppBasePathname(pathname?: string): string {
   const raw = pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '/');
-  const stripped = raw.replace(/\/(?:s|apps|app)\/[a-zA-Z0-9_-]+\/?$/, '/');
+  const stripped = raw
+    .replace(/\/index\.html$/i, '/')
+    .replace(/\/(?:s|apps|app)\/[^/]+(?:\/(?:install|download(?:\.apk)?))?\/?$/i, '/')
+    .replace(/\/(?:upload|studio|dashboard)\/?$/i, '/');
   if (!stripped) return '/';
   return stripped.endsWith('/') ? stripped : `${stripped}/`;
 }

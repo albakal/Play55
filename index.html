@@ -5,29 +5,73 @@
     <script>
       (function () {
         if (document.querySelector('meta[name="omran-ssr"]')) return;
-        var p = window.location.pathname || '/';
-        var host = window.location.hostname || '';
-        var appM = /^(.*)\/(?:apps|app)\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(p);
-        if (appM) {
-          var base = (appM[1] || '') + '/';
-          window.location.replace(base + '?app=' + encodeURIComponent(appM[2]) + window.location.hash);
+        var loc = window.location;
+        var p = loc.pathname || '/';
+        var host = loc.hostname || '';
+        var search = loc.search || '';
+        var hash = loc.hash || '';
+
+        function mergeQueryAndReplace(basePath, updates) {
+          var params = new URLSearchParams(search);
+          for (var k in updates) {
+            if (Object.prototype.hasOwnProperty.call(updates, k) && updates[k]) {
+              params.set(k, updates[k]);
+            }
+          }
+          var qs = params.toString();
+          loc.replace(basePath + (qs ? '?' + qs : '') + hash);
+        }
+
+        var appM = /^(.*)\/(?:apps|app)\/([^/?#]+?)(?:\/(install|download(?:\.apk)?))?\/?$/i.exec(p);
+        if (appM && appM[2]) {
+          var appBase = (appM[1] || '') + '/';
+          var decodedApp = appM[2];
+          try {
+            decodedApp = decodeURIComponent(appM[2]);
+          } catch (e) {}
+          var updates = { app: decodedApp };
+          if (appM[3]) updates.install = '1';
+          mergeQueryAndReplace(appBase, updates);
           return;
         }
-        var sM = /^(.*)\/s\/([a-zA-Z0-9_-]{4,32})\/?$/.exec(p);
-        if (sM) {
+
+        var sM = /^(.*)\/s\/([^/?#]+?)(?:\/(install|download(?:\.apk)?))?\/?$/i.exec(p);
+        if (sM && sM[2]) {
           var sBase = (sM[1] || '') + '/';
-          window.location.replace(sBase + '?s=' + encodeURIComponent(sM[2]) + window.location.hash);
+          var decodedCode = sM[2];
+          try {
+            decodedCode = decodeURIComponent(sM[2]);
+          } catch (e) {}
+          var sUpdates = { s: decodedCode };
+          if (sM[3]) sUpdates.install = '1';
+          mergeQueryAndReplace(sBase, sUpdates);
           return;
         }
+
+        var tabM = /^(.*)\/(?:upload|studio|dashboard)\/?$/i.exec(p);
+        if (tabM) {
+          var tBase = (tabM[1] || '') + '/';
+          mergeQueryAndReplace(tBase, { tab: 'upload' });
+          return;
+        }
+
         if (/\.github\.io$/i.test(host)) {
           var repoMatch = /^\/([^/]+)(?:\/(.*))?$/.exec(p);
           if (repoMatch && repoMatch[1]) {
             var expectedBase = '/' + repoMatch[1] + '/';
             var sub = repoMatch[2] || '';
-            if (p !== expectedBase && sub !== 'index.html') {
-              window.location.replace(expectedBase + window.location.search + window.location.hash);
+            if (sub === 'index.html') {
+              try {
+                window.history.replaceState(null, '', expectedBase + search + hash);
+              } catch (e) {}
+            } else if (p !== expectedBase) {
+              loc.replace(expectedBase + search + hash);
             }
           }
+        } else if (/\/index\.html$/i.test(p)) {
+          try {
+            window.history.replaceState(null, '', p.replace(/\/index\.html$/i, '/') + search + hash);
+          } catch (e) {}
         }
       })();
     </script>
