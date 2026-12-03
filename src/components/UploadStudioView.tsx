@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { DragEvent, FormEvent } from 'react';
+import type { DragEvent, FormEvent, KeyboardEvent } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -19,8 +19,7 @@ import {
   Lock,
   LogOut,
   Mail,
-  Package,
-  RefreshCw,
+  Plus,
   Share2,
   ShieldCheck,
   Sparkles,
@@ -42,7 +41,6 @@ import {
   auth,
   cloudDeleteApp,
   cloudPublishOrUpdateApp,
-  compressBlobToDataUrl,
   compressImageDataUrlForCloud,
 } from '../firebase.ts';
 import { parseApkFile } from '../utils/apkParser.ts';
@@ -52,6 +50,7 @@ import {
   localMarkAppSynced,
   localPublishApp,
   localUpdateApp,
+  localUpsertAppCache,
 } from '../utils/localStoreEngine.ts';
 import {
   buildCanonicalAppPageUrl,
@@ -69,7 +68,11 @@ import {
   verifyGithubTokenClient,
 } from '../utils/githubClient.ts';
 import { shareShortLinkWithAppImage } from '../utils/shareWithImage.ts';
-import { isGitHubReleaseApkUrl, sanitizePublicHttpsApkUrl } from '../utils/urlValidation.ts';
+import {
+  isGitHubReleaseApkUrl,
+  sanitizePublicHttpsApkUrl,
+  sanitizePublicHttpsImageUrl,
+} from '../utils/urlValidation.ts';
 import { AppIcon } from './AppIcon.tsx';
 
 interface GithubRepoOption {
@@ -129,21 +132,6 @@ const CATEGORIES: AppCategory[] = [
   'الألعاب',
 ];
 
-interface PromoPreview {
-  id: string;
-  file: File;
-  url: string;
-}
-
-function fileToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(reader.error || new Error('Failed reading image'));
-    reader.readAsDataURL(blob);
-  });
-}
-
 export function UploadStudioView({
   user,
   apps,
@@ -163,8 +151,6 @@ export function UploadStudioView({
   onAppDeleted,
 }: UploadStudioViewProps) {
   const apkInputRef = useRef<HTMLInputElement>(null);
-  const customIconInputRef = useRef<HTMLInputElement>(null);
-  const screenshotsInputRef = useRef<HTMLInputElement>(null);
 
   // Manual Auth form state
   const [authMode, setAuthMode] = useState<'register' | 'login'>('login');
@@ -178,11 +164,14 @@ export function UploadStudioView({
   const [apkDragging, setApkDragging] = useState(false);
   const [extracted, setExtracted] = useState<ExtractedApkInfo | null>(null);
 
-  const [customIconFile, setCustomIconFile] = useState<File | null>(null);
-  const [customIconPreview, setCustomIconPreview] = useState<string | null>(null);
+  const [iconUrlInput, setIconUrlInput] = useState('');
+  const [clearIconUrl, setClearIconUrl] = useState(false);
+  const [iconLoadError, setIconLoadError] = useState(false);
 
-  const [existingScreenshots, setExistingScreenshots] = useState<string[]>([]);
-  const [screenshots, setScreenshots] = useState<PromoPreview[]>([]);
+  const [promoImageUrls, setPromoImageUrls] = useState<string[]>([]);
+  const [promoUrlDraft, setPromoUrlDraft] = useState('');
+  const [promoUrlError, setPromoUrlError] = useState<string | null>(null);
+  const [brokenPromoUrls, setBrokenPromoUrls] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -345,13 +334,13 @@ export function UploadStudioView({
       setError(null);
       setApkFile(null);
       setExtracted(null);
-      setCustomIconFile(null);
-      setCustomIconPreview((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
-      setExistingScreenshots(editingApp.screenshots || []);
-      setScreenshots([]);
+      setIconUrlInput(editingApp.iconUrl?.startsWith('https://') ? editingApp.iconUrl : '');
+      setClearIconUrl(false);
+      setIconLoadError(false);
+      setPromoImageUrls((editingApp.screenshots || []).slice(0, 8));
+      setPromoUrlDraft('');
+      setPromoUrlError(null);
+      setBrokenPromoUrls({});
       setName(editingApp.name);
       setDeveloper(editingApp.developer);
       setCategory(editingApp.category);
@@ -485,11 +474,13 @@ export function UploadStudioView({
   const resetFormFields = () => {
     setApkFile(null);
     setExtracted(null);
-    setCustomIconFile(null);
-    if (customIconPreview) URL.revokeObjectURL(customIconPreview);
-    setCustomIconPreview(null);
-    setExistingScreenshots([]);
-    setScreenshots([]);
+    setIconUrlInput('');
+    setClearIconUrl(false);
+    setIconLoadError(false);
+    setPromoImageUrls([]);
+    setPromoUrlDraft('');
+    setPromoUrlError(null);
+    setBrokenPromoUrls({});
     setName('');
     setDeveloper(user?.displayName || '');
     setCategory('الإنتاجية');
@@ -726,11 +717,6 @@ export function UploadStudioView({
       if (!name.trim() && info.appLabel) {
         setName(info.appLabel);
       }
-      if (customIconPreview) {
-        URL.revokeObjectURL(customIconPreview);
-        setCustomIconPreview(null);
-        setCustomIconFile(null);
-      }
     } catch {
       setApkFile(null);
       setExtracted(null);
@@ -787,35 +773,62 @@ export function UploadStudioView({
     }
   };
 
-  const handleCustomIconSelect = (file: File | undefined) => {
-    if (!file) return;
-    if (customIconPreview) URL.revokeObjectURL(customIconPreview);
-    setCustomIconFile(file);
-    setCustomIconPreview(URL.createObjectURL(file));
-  };
-
-  const handleScreenshotsAdd = (files: FileList | null) => {
-    if (!files) return;
-    const incoming: PromoPreview[] = [];
-    for (let i = 0; i < files.length; i++) {
-      if (screenshots.length + incoming.length >= 8) break;
-      const f = files[i];
-      if (!f.type.startsWith('image/')) continue;
-      incoming.push({
-        id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
-        file: f,
-        url: URL.createObjectURL(f),
-      });
+  const parsePromoUrlCandidates = (rawInput: string) => {
+    const tokens = rawInput
+      .split(/[\s,]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const validUrls: string[] = [];
+    const invalidTokens: string[] = [];
+    for (const token of tokens) {
+      const safe = sanitizePublicHttpsImageUrl(token);
+      if (safe) {
+        validUrls.push(safe);
+      } else {
+        invalidTokens.push(token);
+      }
     }
-    setScreenshots((prev) => [...prev, ...incoming]);
+    return { validUrls, invalidTokens };
   };
 
-  const removeScreenshot = (id: string) => {
-    setScreenshots((prev) => {
-      const target = prev.find((item) => item.id === id);
-      if (target) URL.revokeObjectURL(target.url);
-      return prev.filter((item) => item.id !== id);
+  const handleAddPromoUrls = () => {
+    const raw = promoUrlDraft.trim();
+    if (!raw) {
+      setPromoUrlError('يرجى لصق رابط صورة مباشر يبدأ بـ https:// أولاً.');
+      return;
+    }
+    const { validUrls, invalidTokens } = parsePromoUrlCandidates(raw);
+    if (invalidTokens.length > 0) {
+      setPromoUrlError(
+        'أحد الروابط غير صالح؛ يجب أن يبدأ كل رابط بـ https:// ويكون عنوان صورة عام مباشر دون مسافات.'
+      );
+      return;
+    }
+    if (validUrls.length === 0) return;
+
+    setPromoImageUrls((prev) => {
+      const merged = [...prev];
+      for (const url of validUrls) {
+        if (merged.length >= 8) break;
+        if (!merged.includes(url)) {
+          merged.push(url);
+        }
+      }
+      return merged;
     });
+    setPromoUrlDraft('');
+    setPromoUrlError(null);
+  };
+
+  const handlePromoDraftKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleAddPromoUrls();
+    }
+  };
+
+  const handleRemovePromoUrl = (index: number) => {
+    setPromoImageUrls((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -835,6 +848,34 @@ export function UploadStudioView({
       setError('رابط الاستضافة الخارجية غير صالح؛ يجب أن يبدأ بـ https:// ويكون نطاقاً عاماً مباشراً.');
       return;
     }
+
+    const trimmedIconUrl = iconUrlInput.trim();
+    const safeIconInputUrl = trimmedIconUrl ? sanitizePublicHttpsImageUrl(trimmedIconUrl) : null;
+    if (trimmedIconUrl && !safeIconInputUrl) {
+      setError('رابط صورة أيقونة التطبيق غير صالح؛ يجب أن يبدأ بـ https:// ولا يحتوي على مسافات أو عناوين محلية.');
+      return;
+    }
+
+    const finalPromoUrls = [...promoImageUrls].slice(0, 8);
+    const pendingDraft = promoUrlDraft.trim();
+    if (pendingDraft) {
+      const { validUrls, invalidTokens } = parsePromoUrlCandidates(pendingDraft);
+      if (invalidTokens.length > 0) {
+        setPromoUrlError('رابط الصورة الترويجية غير صالح؛ يجب أن يبدأ بـ https:// ويكون مباشراً.');
+        setError('أحد روابط الصور الترويجية غير صالح؛ يرجى تصحيحه أو مسحه قبل الحفظ.');
+        return;
+      }
+      for (const url of validUrls) {
+        if (finalPromoUrls.length >= 8) break;
+        if (!finalPromoUrls.includes(url)) {
+          finalPromoUrls.push(url);
+        }
+      }
+      setPromoImageUrls(finalPromoUrls);
+      setPromoUrlDraft('');
+      setPromoUrlError(null);
+    }
+
     if (!isUpdate && !apkFile && !safeExternalUrl) {
       setError('يرجى رفع ملف APK أو إدخال رابط استضافة خارجية مباشر (HTTPS) أولاً.');
       return;
@@ -897,16 +938,6 @@ export function UploadStudioView({
       formData.append('clearExternalApkUrl', 'true');
     }
 
-    if (customIconFile) {
-      formData.append('icon', customIconFile);
-    } else if (extracted?.iconBlob && extracted.iconFilename) {
-      formData.append('icon', extracted.iconBlob, extracted.iconFilename);
-    }
-
-    for (const item of screenshots) {
-      formData.append('screenshots', item.file);
-    }
-
     formData.append('name', name.trim());
     formData.append('developer', developer.trim() || user.displayName || 'مطور مستقل');
     formData.append('category', category);
@@ -936,57 +967,16 @@ export function UploadStudioView({
       }
     }
 
+    if (safeIconInputUrl) {
+      formData.append('portableIconUrl', safeIconInputUrl);
+    } else if (clearIconUrl || !isUpdate) {
+      formData.append('portableIconUrl', './media/store/brand_nabd.svg');
+    }
+
+    formData.append('portableScreenshots', JSON.stringify(finalPromoUrls));
+
     setUploading(true);
     setUploadProgress(0);
-
-    // Prepare portable compressed icon & promo screenshots so both Express and static hosts preserve visuals
-    let preparedPortableIcon = '';
-    if (customIconFile) {
-      preparedPortableIcon =
-        (await compressBlobToDataUrl(customIconFile, 90_000, 256)) ||
-        (await fileToDataUrl(customIconFile).catch(() => ''));
-    } else if (extracted?.iconBlob) {
-      preparedPortableIcon =
-        (await compressBlobToDataUrl(extracted.iconBlob, 90_000, 256)) ||
-        extracted.iconDataUrl ||
-        '';
-    } else if (extracted?.iconDataUrl) {
-      preparedPortableIcon =
-        (await compressImageDataUrlForCloud(extracted.iconDataUrl, 90_000, 256)) ||
-        extracted.iconDataUrl;
-    } else if (editingApp?.iconUrl) {
-      preparedPortableIcon =
-        (await compressImageDataUrlForCloud(editingApp.iconUrl, 90_000, 256)) ||
-        editingApp.iconUrl;
-    }
-    if (preparedPortableIcon && preparedPortableIcon.length <= 140_000) {
-      formData.append('portableIconUrl', preparedPortableIcon);
-    }
-
-    const preparedPortableShots: string[] = [];
-    for (const existingShot of existingScreenshots) {
-      if (preparedPortableShots.length >= 6) break;
-      const compacted =
-        (await compressImageDataUrlForCloud(existingShot, 100_000, 720)) || existingShot;
-      if (compacted && compacted.length <= 140_000) {
-        preparedPortableShots.push(compacted);
-      }
-    }
-    for (const item of screenshots) {
-      if (preparedPortableShots.length >= 8) break;
-      const compressed =
-        (await compressBlobToDataUrl(item.file, 100_000, 720)) ||
-        (await fileToDataUrl(item.file).catch(() => ''));
-      if (compressed && compressed.length <= 140_000) {
-        preparedPortableShots.push(compressed);
-      }
-    }
-    if (
-      preparedPortableShots.length > 0 ||
-      (isUpdate && existingScreenshots.length !== (editingApp?.screenshots?.length || 0))
-    ) {
-      formData.append('portableScreenshots', JSON.stringify(preparedPortableShots));
-    }
 
     const finalizeSave = async (savedApp: StoreApp, fromServer: boolean) => {
       let workingApp: StoreApp = { ...savedApp };
@@ -1020,13 +1010,10 @@ export function UploadStudioView({
         }
       }
 
-      const candidateIconUrl = preparedPortableIcon || workingApp.iconUrl;
-      const candidateScreenshots =
-        preparedPortableShots.length > 0
-          ? preparedPortableShots
-          : isUpdate && existingScreenshots.length !== (editingApp?.screenshots?.length || 0)
-          ? existingScreenshots
-          : workingApp.screenshots;
+      const candidateIconUrl =
+        safeIconInputUrl ||
+        (clearIconUrl ? './media/store/brand_nabd.svg' : workingApp.iconUrl || './media/store/brand_nabd.svg');
+      const candidateScreenshots = finalPromoUrls;
 
       if (user.provider === 'google' && auth.currentUser?.emailVerified) {
         try {
@@ -1039,8 +1026,8 @@ export function UploadStudioView({
           const cloudResult = await cloudPublishOrUpdateApp(
             cloudCandidate,
             isUpdate,
-            editingApp
-              ? { iconUrl: editingApp.iconUrl, screenshots: editingApp.screenshots }
+            editingApp && !clearIconUrl
+              ? { iconUrl: editingApp.iconUrl, screenshots: candidateScreenshots }
               : undefined
           );
           if (cloudResult.ok && cloudResult.syncedApp) {
@@ -1052,17 +1039,31 @@ export function UploadStudioView({
               screenshots: workingApp.screenshots,
             });
           } else {
+            if (!fromServer) {
+              setUploading(false);
+              setError(
+                'تعذر توثيق الجلسة السحابية لتحديث التطبيق على الرابط الأساسي لجميع الزوار. يرجى إعادة تسجيل الدخول بحساب Google ثم المحاولة مجدداً.'
+              );
+              return;
+            }
             syncedToCloud = false;
             cloudSyncWarning =
               cloudSyncWarning ||
-              'تم حفظ التطبيق محلياً، لكن تعذر توثيق الجلسة السحابية لمزامنة الصور مع جميع الزوار.';
+              'تم حفظ التحديث على الخادم، لكن تعذر توثيق الجلسة السحابية لمزامنة التحديث مع GitHub Pages.';
           }
         } catch (cloudErr) {
+          console.error('Cloud publish failed:', cloudErr);
+          if (!fromServer) {
+            setUploading(false);
+            setError(
+              'فشل حفظ التحديث في قاعدة البيانات السحابية للمتجر، ولن يظهر للزوار على الرابط الأساسي. تأكد من الاتصال وصلاحيات الحساب ثم أعد الضغط على تحديث.'
+            );
+            return;
+          }
           syncedToCloud = false;
           cloudSyncWarning =
             cloudSyncWarning ||
-            'تم حفظ التطبيق محلياً، لكن فشلت المزامنة السحابية للصور في Firestore. تأكد من الاتصال وحاول تحديث الإصدار مجدداً.';
-          console.error('Cloud publish failed:', cloudErr);
+            'تم حفظ التحديث على خادم المتجر، لكن تعذرت المزامنة السحابية الفورية مع Firestore.';
         }
       } else {
         syncedToCloud = false;
@@ -1074,9 +1075,9 @@ export function UploadStudioView({
           screenshots: candidateScreenshots,
           syncedToCloud: false,
         };
-        if (!serverOnline && !cloudSyncWarning) {
+        if (!fromServer && !cloudSyncWarning) {
           cloudSyncWarning =
-            'تم إنشاء رابط مضغوط وتقصيره للمشاركة السريعة. للحصول على مزامنة سحابية دائمة للصور من أي جهاز، يمكنك تفعيل المزامنة عبر حساب Google.';
+            'تنبيه: تم الحفظ على متصفحك الحالي فقط لأنك لم تربط المزامنة السحابية (Google). ليظهر التحديث فوراً لأي زائر يدخل على الرابط الأساسي، اضغط «ربط Google الآن» ثم أعد الضغط على «تحديث».';
         }
       }
 
@@ -1126,6 +1127,8 @@ export function UploadStudioView({
         serverSynced,
         syncedToCloud,
       };
+
+      await localUpsertAppCache(finalApp).catch(() => {});
 
       const effectiveServerLive = Boolean(fromServer || serverOnline);
       const isGlobalShare = syncedToCloud || (serverSynced && effectiveServerLive);
@@ -1188,15 +1191,17 @@ export function UploadStudioView({
     const saveLocally = async () => {
       try {
         setUploadProgress(60);
-        const iconBlob = customIconFile || extracted?.iconBlob || null;
+        const iconSource =
+          safeIconInputUrl || (clearIconUrl ? './media/store/brand_nabd.svg' : null);
         const savedApp = editingApp
           ? await localUpdateApp({
               existingApp: editingApp,
               apkFile,
               externalApkUrl: resolvedExternalUrl || undefined,
               clearExternalApkUrl,
-              iconSource: iconBlob,
-              screenshots: screenshots.map((s) => s.file),
+              iconSource,
+              screenshots: finalPromoUrls,
+              replaceScreenshots: true,
               name: name.trim(),
               developer: developer.trim() || user.displayName || 'مطور مستقل',
               category,
@@ -1219,8 +1224,8 @@ export function UploadStudioView({
           : await localPublishApp({
               apkFile,
               externalApkUrl: resolvedExternalUrl || undefined,
-              iconSource: iconBlob,
-              screenshots: screenshots.map((s) => s.file),
+              iconSource: iconSource || './media/store/brand_nabd.svg',
+              screenshots: finalPromoUrls,
               name: name.trim(),
               developer: developer.trim() || user.displayName || 'مطور مستقل',
               category,
@@ -1281,7 +1286,7 @@ export function UploadStudioView({
           setError('تم الرفع ولكن تعذر قراءة استجابة الخادم.');
         }
       } else if (
-        (!editingApp && xhr.status === 404) ||
+        xhr.status === 404 ||
         xhr.status === 405 ||
         !contentType.includes('application/json')
       ) {
@@ -1304,10 +1309,10 @@ export function UploadStudioView({
     xhr.send(formData);
   };
 
+  const validTypedIconUrl = sanitizePublicHttpsImageUrl(iconUrlInput);
   const activeIconPreview =
-    customIconPreview ||
-    extracted?.iconDataUrl ||
-    (editingApp ? resolveAssetUrl(editingApp.iconUrl) : null);
+    validTypedIconUrl ||
+    (!clearIconUrl && editingApp ? resolveAssetUrl(editingApp.iconUrl) : null);
 
   if (authLoading) {
     return (
@@ -2238,8 +2243,8 @@ export function UploadStudioView({
           </h1>
           <p className="text-sm text-[#5F6368]">
             {editingApp
-              ? `سيتم تحديث التطبيق وتصدير الإصدار الجديد مع الاحتفاظ بنفس الرابط الدائم (${editingApp.id}). يمكنك رفع APK جديد أو تعديل البيانات فقط.`
-              : 'ارفع ملف APK لاستخراج الأيقونة وبيانات الحزمة تلقائياً، ثم أضف الصور الترويجية والوصف للنشر الفوري.'}
+              ? `سيتم تحديث التطبيق وتصدير الإصدار الجديد مع الاحتفاظ بنفس الرابط الدائم (${editingApp.id}). يمكنك رفع APK جديد أو تعديل رابط الأيقونة والصور والبيانات مباشرة.`
+              : 'ارفع ملف APK لقراءة بيانات الحزمة تلقائياً، ثم أضف رابط الأيقونة والصور الترويجية والوصف للنشر الفوري.'}
           </p>
         </div>
 
@@ -2271,13 +2276,13 @@ export function UploadStudioView({
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-8">
-        {/* Step 1: APK Upload & Automatic Icon/Metadata Extraction */}
+        {/* Step 1: APK Upload & Icon URL */}
         <section className="space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-lg font-bold text-[#202124]">
               {editingApp
-                ? '1. تحديث ملف APK (اختياري) أو تعديل الأيقونة'
-                : '1. حزمة التطبيق (APK) واستخراج الأيقونة'}
+                ? '1. تحديث ملف APK (اختياري) ورابط أيقونة التطبيق'
+                : '1. حزمة التطبيق (APK) ورابط الأيقونة'}
             </h2>
             {apkFile && (
               <button
@@ -2323,36 +2328,16 @@ export function UploadStudioView({
             >
               {editingApp ? (
                 <div className="flex flex-col items-center gap-3">
-                  <div className="relative">
-                    <img
-                      src={activeIconPreview || ''}
-                      alt={editingApp.name}
-                      className="w-16 h-16 rounded-2xl object-cover border border-black/10 bg-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        customIconInputRef.current?.click();
-                      }}
-                      title="تغيير الأيقونة"
-                      className="absolute -bottom-1.5 -left-1.5 p-1.5 bg-white border border-[#DADCE0] rounded-full text-[#202124] hover:text-[#01875F] shadow-xs"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    </button>
-                    <input
-                      ref={customIconInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      className="hidden"
-                      onChange={(e) => handleCustomIconSelect(e.target.files?.[0])}
-                    />
-                  </div>
+                  <AppIcon
+                    src={activeIconPreview || './media/store/brand_nabd.svg'}
+                    alt={editingApp.name}
+                    className="w-16 h-16 rounded-2xl"
+                  />
                   <p className="font-display text-sm font-bold text-[#202124]">
                     الحزمة الحالية محفوظة (v{editingApp.versionName}) — اضغط لرفع ملف APK أحدث إذا رغبت
                   </p>
                   <p className="text-xs text-[#5F6368]">
-                    أو اكتفِ بتعديل رقم الإصدار والوصف بالأسفل وسيتم الحفاظ على الحزمة والأيقونة الحالية.
+                    أو اكتفِ بتعديل رابط الأيقونة والصور والوصف بالأسفل ثم اضغط «تحديث التطبيق».
                   </p>
                 </div>
               ) : (
@@ -2364,7 +2349,7 @@ export function UploadStudioView({
                     اسحب ملف APK وأفلته هنا، أو اضغط للاختيار من جهازك
                   </p>
                   <p className="text-xs text-[#5F6368]">
-                    يتحقق النظام من سلامة الحزمة ويستخرج الأيقونة، اسم الحزمة، رقم الإصدار تلقائياً (حتى 150 MB)
+                    يتحقق النظام من سلامة الحزمة ويقرأ اسم الحزمة ورقم الإصدار تلقائياً (حتى 150 MB)
                   </p>
                 </>
               )}
@@ -2373,35 +2358,11 @@ export function UploadStudioView({
             <div className="p-5 sm:p-6 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-4">
-                  {/* Extracted / Custom Icon Preview */}
-                  <div className="relative shrink-0">
-                    {activeIconPreview ? (
-                      <img
-                        src={activeIconPreview}
-                        alt="أيقونة التطبيق المستخرجة"
-                        className="w-20 h-20 rounded-2xl object-cover border border-black/10 bg-white shadow-xs"
-                      />
-                    ) : (
-                      <div className="w-20 h-20 rounded-2xl bg-[#E8EAED] text-[#5F6368] flex items-center justify-center">
-                        <Package className="w-8 h-8" />
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => customIconInputRef.current?.click()}
-                      title="استبدال الأيقونة"
-                      className="absolute -bottom-1.5 -left-1.5 p-1.5 bg-white border border-[#DADCE0] rounded-full text-[#202124] hover:text-[#01875F] shadow-xs"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    </button>
-                    <input
-                      ref={customIconInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      className="hidden"
-                      onChange={(e) => handleCustomIconSelect(e.target.files?.[0])}
-                    />
-                  </div>
+                  <AppIcon
+                    src={activeIconPreview || './media/store/brand_nabd.svg'}
+                    alt={name || 'أيقونة التطبيق'}
+                    className="w-20 h-20 rounded-2xl shrink-0"
+                  />
 
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 text-sm font-bold text-[#202124]">
@@ -2413,14 +2374,12 @@ export function UploadStudioView({
 
                     {parsingApk ? (
                       <p className="text-xs text-[#01875F] font-medium">
-                        جاري فحص محتويات الحزمة واستخراج الأيقونة والبيانات...
+                        جاري فحص محتويات الحزمة واستخراج بيانات الإصدار...
                       </p>
                     ) : (
                       <div className="text-xs text-[#5F6368] space-y-0.5">
                         <p>
-                          {extracted?.iconDataUrl
-                            ? `تم استخراج الأيقونة تلقائياً من (${extracted.iconSourcePath})`
-                            : 'لم تحتوي الحزمة على أيقونة نقطية؛ يمكنك رفع أيقونة مخصصة بالضغط على زر التحديث.'}
+                          تم التحقق من بيانات الحزمة تلقائياً — أدخل رابط صورة الأيقونة في الخانة أدناه بدلاً من الصورة المستخرجة من APK.
                         </p>
                         <p className="font-mono tabular-nums" dir="ltr">
                           {extracted?.packageName} · v{extracted?.versionName} · {extracted?.sizeMB} MB ·{' '}
@@ -2464,6 +2423,97 @@ export function UploadStudioView({
               </div>
             </div>
           )}
+
+          {/* App Icon Image URL Field */}
+          <div className="p-4 sm:p-5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+              <div className="relative shrink-0">
+                <AppIcon
+                  src={activeIconPreview || './media/store/brand_nabd.svg'}
+                  alt={name || 'معاينة أيقونة التطبيق'}
+                  className="w-16 h-16 rounded-2xl"
+                />
+                {validTypedIconUrl && (
+                  <img
+                    src={validTypedIconUrl}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    onLoad={() => setIconLoadError(false)}
+                    onError={() => setIconLoadError(true)}
+                    className="hidden"
+                  />
+                )}
+              </div>
+
+              <div className="flex-1 space-y-2 min-w-0">
+                <label
+                  htmlFor="app-icon-url"
+                  className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#202124]"
+                >
+                  <ImagePlus className="w-4 h-4 text-[#01875F] shrink-0" />
+                  <span>رابط صورة أيقونة التطبيق (URL)</span>
+                </label>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="app-icon-url"
+                    type="url"
+                    dir="ltr"
+                    maxLength={1000}
+                    value={iconUrlInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setIconUrlInput(val);
+                      setIconLoadError(false);
+                      if (val.trim()) setClearIconUrl(false);
+                    }}
+                    placeholder="https://example.com/app-icon.png"
+                    className="flex-1 px-3.5 py-2.5 text-xs sm:text-sm font-mono bg-white border border-[#DADCE0] rounded-xl focus:outline-none focus:border-[#01875F]"
+                  />
+                  {(iconUrlInput || (editingApp && !clearIconUrl && editingApp.iconUrl)) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIconUrlInput('');
+                        setClearIconUrl(true);
+                        setIconLoadError(false);
+                      }}
+                      className="px-3.5 py-2 text-xs font-medium text-[#5F6368] hover:text-red-600 bg-white border border-[#DADCE0] rounded-xl transition-colors shrink-0"
+                    >
+                      مسح الرابط
+                    </button>
+                  )}
+                </div>
+
+                {iconUrlInput.trim() ? (
+                  !validTypedIconUrl ? (
+                    <p className="text-[11px] font-medium text-amber-700 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>يجب أن يبدأ رابط الأيقونة بـ https:// ولا يحتوي على مسافات أو عناوين محلية.</span>
+                    </p>
+                  ) : iconLoadError ? (
+                    <p className="text-[11px] font-medium text-amber-700 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>تعذر تحميل الصورة من هذا الرابط للمعاينة — تأكد أن الرابط مباشر لصورة وتسمح الخادم بعرضها.</span>
+                    </p>
+                  ) : (
+                    <p className="text-[11px] font-medium text-[#01875F] flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>رابط الأيقونة جاهز وسيظهر لجميع الزوار بدلاً من الأيقونة المستخرجة من ملف APK.</span>
+                    </p>
+                  )
+                ) : (
+                  <p className="text-[11px] text-[#5F6368] leading-relaxed">
+                    ضع رابط صورة مباشر (PNG أو JPG أو WebP) يبدأ بـ{' '}
+                    <span className="font-mono" dir="ltr">
+                      https://
+                    </span>{' '}
+                    لعرض أيقونة التطبيق للزوار في الواجهة الرئيسية وصفحة التطبيق وروابط المشاركة.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
 
           {/* External APK Hosting URL Field (HTTPS Direct Link or GitHub Releases) */}
           <div className="p-4 sm:p-5 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-3">
@@ -2584,89 +2634,121 @@ export function UploadStudioView({
           </div>
         </section>
 
-        {/* Step 2: Promotional & Visual Guide Screenshots */}
+        {/* Step 2: Promotional & Visual Guide Screenshots (URLs) */}
         <section className="space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-lg font-bold text-[#202124]">
-                2. الصور الترويجية والتوجيهية للتطبيق
+                2. الصور الترويجية والتوجيهية للتطبيق (عبر الروابط)
               </h2>
               <p className="text-xs text-[#5F6368]">
-                أضف لقطات شاشة أو صوراً توجيهية للمستخدمين (حتى 8 صور) لعرضها في صفحة التطبيق وروابط المشاركة.
+                أضف روابط الصور الترويجية (حتى 8 صور) ليتم استدعاؤها وعرضها مباشرة للمستخدمين في صفحة التطبيق والرابط الأساسي.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => screenshotsInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#202124] bg-[#F8F9FA] hover:bg-[#F1F3F4] border border-[#DADCE0] rounded-xl transition-colors whitespace-nowrap"
-            >
-              <ImagePlus className="w-4 h-4 text-[#01875F]" />
-              <span>إضافة صور ترويجية</span>
-            </button>
-            <input
-              ref={screenshotsInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              multiple
-              className="hidden"
-              onChange={(e) => handleScreenshotsAdd(e.target.files)}
-            />
+            <span className="text-xs font-semibold text-[#5F6368] bg-[#F1F3F4] px-2.5 py-1 rounded-lg tabular-nums">
+              {promoImageUrls.length} / 8 صور
+            </span>
           </div>
 
-          {existingScreenshots.length > 0 || screenshots.length > 0 ? (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-              {existingScreenshots.map((shotUrl, idx) => (
-                <div
-                  key={`existing-${idx}`}
-                  className="relative group aspect-video rounded-xl overflow-hidden border border-[#E8EAED] bg-[#F8F9FA]"
-                >
-                  <img
-                    src={resolveAssetUrl(shotUrl)}
-                    alt={`صورة ترويجية حالية ${idx + 1}`}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExistingScreenshots((prev) => prev.filter((_, i) => i !== idx))
-                    }
-                    aria-label="إزالة الصورة"
-                    className="absolute top-2 left-2 p-1 bg-black/65 hover:bg-red-600 text-white rounded-full transition-colors"
+          <div className="p-4 bg-[#F8F9FA] border border-[#E8EAED] rounded-2xl space-y-2.5">
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="promo-url-input"
+                type="url"
+                dir="ltr"
+                maxLength={2500}
+                value={promoUrlDraft}
+                onChange={(e) => {
+                  setPromoUrlDraft(e.target.value);
+                  if (promoUrlError) setPromoUrlError(null);
+                }}
+                onKeyDown={handlePromoDraftKeyDown}
+                placeholder="https://example.com/promo-screenshot.jpg"
+                aria-label="رابط الصورة الترويجية"
+                className="flex-1 px-3.5 py-2.5 text-xs sm:text-sm font-mono bg-white border border-[#DADCE0] rounded-xl focus:outline-none focus:border-[#01875F]"
+              />
+              <button
+                type="button"
+                disabled={promoImageUrls.length >= 8}
+                onClick={handleAddPromoUrls}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>إضافة رابط الصورة</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-[#5F6368]">
+              الصق رابط صورة مباشر يبدأ بـ{' '}
+              <span className="font-mono" dir="ltr">
+                https://
+              </span>{' '}
+              (يمكنك لصق عدة روابط مفصولة بمسافة أو سطر جديد) ثم اضغط «إضافة رابط الصورة».
+            </p>
+            {promoUrlError && (
+              <p className="text-[11px] font-medium text-red-700 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{promoUrlError}</span>
+              </p>
+            )}
+          </div>
+
+          {promoImageUrls.length > 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+              {promoImageUrls.map((shotUrl, idx) => {
+                const isBroken = Boolean(brokenPromoUrls[shotUrl]);
+                return (
+                  <div
+                    key={`${shotUrl}-${idx}`}
+                    className="relative group rounded-xl overflow-hidden border border-[#E8EAED] bg-[#F8F9FA] flex flex-col"
                   >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-              {screenshots.map((shot) => (
-                <div
-                  key={shot.id}
-                  className="relative group aspect-video rounded-xl overflow-hidden border border-[#E8EAED] bg-[#F8F9FA]"
-                >
-                  <img
-                    src={shot.url}
-                    alt="صورة ترويجية مرفوعة"
-                    className="w-full h-full object-cover"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => removeScreenshot(shot.id)}
-                    aria-label="إزالة الصورة"
-                    className="absolute top-2 left-2 p-1 bg-black/65 hover:bg-red-600 text-white rounded-full transition-colors"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <div className="relative aspect-video bg-[#F1F3F4] overflow-hidden">
+                      <img
+                        src={resolveAssetUrl(shotUrl)}
+                        alt={`صورة ترويجية ${idx + 1}`}
+                        referrerPolicy="no-referrer"
+                        onLoad={() =>
+                          setBrokenPromoUrls((prev) => {
+                            if (!prev[shotUrl]) return prev;
+                            const next = { ...prev };
+                            delete next[shotUrl];
+                            return next;
+                          })
+                        }
+                        onError={() =>
+                          setBrokenPromoUrls((prev) => ({ ...prev, [shotUrl]: true }))
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                      {isBroken && (
+                        <div className="absolute inset-0 bg-amber-50/95 flex flex-col items-center justify-center p-2 text-center gap-1">
+                          <AlertTriangle className="w-4 h-4 text-amber-700" />
+                          <span className="text-[10px] font-medium text-amber-900">
+                            تعذر تحميل الصورة للمعاينة
+                          </span>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePromoUrl(idx)}
+                        aria-label="إزالة الصورة"
+                        className="absolute top-2 left-2 p-1 bg-black/70 hover:bg-red-600 text-white rounded-full transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="px-2.5 py-1.5 bg-white border-t border-[#E8EAED]">
+                      <p className="text-[10px] font-mono text-[#5F6368] truncate" dir="ltr" title={shotUrl}>
+                        {shotUrl}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => screenshotsInputRef.current?.click()}
-              className="w-full py-8 border border-dashed border-[#DADCE0] rounded-2xl text-xs text-[#5F6368] hover:border-[#01875F]/60 hover:bg-[#F8F9FA] transition-colors"
-            >
-              اضغط هنا لاختيار صور ترويجية وتوجيهية من جهازك
-            </button>
+            <div className="w-full py-7 px-4 border border-dashed border-[#DADCE0] rounded-2xl text-center text-xs text-[#5F6368] bg-[#F8F9FA]/50">
+              لم تتم إضافة روابط صور ترويجية بعد. أضف روابط الصور بالأعلى ليتم عرضها لجميع المستخدمين.
+            </div>
           )}
         </section>
 
@@ -2829,6 +2911,21 @@ export function UploadStudioView({
           </div>
         </section>
 
+        {editingApp && !serverOnline && user.provider !== 'google' && (
+          <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900">
+            <span>
+              <strong>ملاحظة هامة للنشر العام:</strong> ليظهر هذا التحديث فوراً لأي زائر يفتح الرابط الأساسي للمتجر عبر GitHub Pages، اربط المزامنة السحابية عبر Google قبل الضغط على «تحديث».
+            </span>
+            <button
+              type="button"
+              onClick={() => void onGoogleSignIn()}
+              className="px-3.5 py-2 text-xs font-semibold text-white bg-[#01875F] hover:bg-[#016E4D] rounded-lg shrink-0"
+            >
+              ربط Google للمزامنة العامة
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className="p-4 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -2883,7 +2980,7 @@ export function UploadStudioView({
                   ? 'جاري حفظ التحديث...'
                   : 'جاري النشر...'
                 : editingApp
-                ? 'حفظ التحديث بنفس الرابط'
+                ? 'تحديث التطبيق بنفس الرابط'
                 : 'نشر التطبيق في المتجر'}
             </span>
           </button>

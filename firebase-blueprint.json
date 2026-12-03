@@ -115,7 +115,7 @@
         },
         "screenshots": {
           "type": "array",
-          "description": "Up to 4 promotional image URLs or compressed thumbnails"
+          "description": "Up to 8 promotional image URLs or compressed thumbnails"
         },
         "apkFilename": {
           "type": "string",

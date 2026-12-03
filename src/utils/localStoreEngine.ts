@@ -9,7 +9,7 @@ import type {
 } from '../types.ts';
 import { DEFAULT_APP_ICON, FALLBACK_APPS, FALLBACK_REVIEWS } from '../catalog/fallbackStore.ts';
 import { isAdminEmail, LEGACY_DEMO_APP_IDS, STORE_NAME } from '../config/storeConfig.ts';
-import { sanitizePublicHttpsApkUrl } from './urlValidation.ts';
+import { sanitizePublicHttpsApkUrl, sanitizePublicHttpsImageUrl } from './urlValidation.ts';
 
 const DB_NAME = 'app_store_plus_db';
 const DB_VERSION = 2;
@@ -544,8 +544,8 @@ export async function localClearSession(): Promise<void> {
 export async function localPublishApp(params: {
   apkFile: File | null;
   externalApkUrl?: string;
-  iconSource: Blob | null;
-  screenshots: File[];
+  iconSource: string | Blob | null;
+  screenshots: Array<File | string>;
   name: string;
   developer: string;
   category: AppCategory;
@@ -574,14 +574,40 @@ export async function localPublishApp(params: {
   const appId = randomId('app');
 
   let iconUrl = DEFAULT_APP_ICON;
-  if (params.iconSource) {
+  if (typeof params.iconSource === 'string') {
+    const trimmed = params.iconSource.trim();
+    const safeUrl = sanitizePublicHttpsImageUrl(trimmed);
+    if (safeUrl) {
+      iconUrl = safeUrl;
+    } else if (
+      trimmed &&
+      trimmed.length <= 120_000 &&
+      (trimmed.startsWith('data:image/') || trimmed.startsWith('./media/') || trimmed.startsWith('/media/'))
+    ) {
+      iconUrl = trimmed;
+    }
+  } else if (params.iconSource) {
     iconUrl = await compressLocalImageBlob(params.iconSource, 256, 95_000);
   }
 
   const screenshotUrls: string[] = [];
-  for (const file of params.screenshots.slice(0, 8)) {
-    const url = await compressLocalImageBlob(file, 900, 120_000);
-    if (url) screenshotUrls.push(url);
+  for (const item of params.screenshots.slice(0, 8)) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      const safeUrl = sanitizePublicHttpsImageUrl(trimmed);
+      if (safeUrl) {
+        screenshotUrls.push(safeUrl);
+      } else if (
+        trimmed &&
+        trimmed.length <= 120_000 &&
+        (trimmed.startsWith('data:image/') || trimmed.startsWith('./media/') || trimmed.startsWith('/media/'))
+      ) {
+        screenshotUrls.push(trimmed);
+      }
+    } else {
+      const url = await compressLocalImageBlob(item, 900, 120_000);
+      if (url) screenshotUrls.push(url);
+    }
   }
 
   const now = new Date().toISOString();
@@ -652,8 +678,9 @@ export async function localUpdateApp(params: {
   apkFile: File | null;
   externalApkUrl?: string;
   clearExternalApkUrl?: boolean;
-  iconSource: Blob | null;
-  screenshots: File[];
+  iconSource: string | Blob | null;
+  screenshots: Array<File | string>;
+  replaceScreenshots?: boolean;
   name: string;
   developer: string;
   category: AppCategory;
@@ -683,16 +710,42 @@ export async function localUpdateApp(params: {
   const db = await openLocalDb();
 
   let iconUrl = params.existingApp.iconUrl;
-  if (params.iconSource) {
+  if (typeof params.iconSource === 'string') {
+    const trimmed = params.iconSource.trim();
+    const safeUrl = sanitizePublicHttpsImageUrl(trimmed);
+    if (safeUrl) {
+      iconUrl = safeUrl;
+    } else if (
+      trimmed &&
+      trimmed.length <= 120_000 &&
+      (trimmed.startsWith('data:image/') || trimmed.startsWith('./media/') || trimmed.startsWith('/media/'))
+    ) {
+      iconUrl = trimmed;
+    }
+  } else if (params.iconSource) {
     iconUrl = await compressLocalImageBlob(params.iconSource, 256, 95_000);
   }
 
   let screenshotUrls = params.existingApp.screenshots;
-  if (params.screenshots.length > 0) {
+  if (params.replaceScreenshots || params.screenshots.length > 0) {
     screenshotUrls = [];
-    for (const file of params.screenshots.slice(0, 8)) {
-      const url = await compressLocalImageBlob(file, 900, 120_000);
-      if (url) screenshotUrls.push(url);
+    for (const item of params.screenshots.slice(0, 8)) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        const safeUrl = sanitizePublicHttpsImageUrl(trimmed);
+        if (safeUrl) {
+          screenshotUrls.push(safeUrl);
+        } else if (
+          trimmed &&
+          trimmed.length <= 120_000 &&
+          (trimmed.startsWith('data:image/') || trimmed.startsWith('./media/') || trimmed.startsWith('/media/'))
+        ) {
+          screenshotUrls.push(trimmed);
+        }
+      } else {
+        const url = await compressLocalImageBlob(item, 900, 120_000);
+        if (url) screenshotUrls.push(url);
+      }
     }
   }
 
@@ -1044,6 +1097,15 @@ export async function localMarkAppSynced(
     }
   } catch {
     // Ignore local flag update failure
+  }
+}
+
+export async function localUpsertAppCache(app: StoreApp): Promise<void> {
+  try {
+    const db = await openLocalDb();
+    await idbPut(db, 'apps', app);
+  } catch {
+    // Ignore cache write errors
   }
 }
 

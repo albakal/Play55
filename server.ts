@@ -39,7 +39,10 @@ import {
   uploadApkBufferToGithubRelease,
   verifyGithubOAuthState,
 } from './server/githubService.ts';
-import { sanitizePublicHttpsApkUrl } from './src/utils/urlValidation.ts';
+import {
+  sanitizePublicHttpsApkUrl,
+  sanitizePublicHttpsImageUrl,
+} from './src/utils/urlValidation.ts';
 
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.join(ROOT_DIR, 'data');
@@ -69,81 +72,6 @@ function mirrorUploadToPublic(sourcePath: string, subfolder: 'icons' | 'screensh
   const destDir = subfolder === 'icons' ? PUBLIC_ICONS_DIR : PUBLIC_SCREENSHOTS_DIR;
   const destPath = path.join(destDir, path.basename(filename));
   fs.promises.copyFile(sourcePath, destPath).catch(() => {});
-}
-
-function scoreServerIconPath(entryPath: string, sizeBytes = 4096): number {
-  const lower = entryPath.toLowerCase();
-  if (
-    lower.endsWith('.9.png') ||
-    lower.includes('abc_') ||
-    lower.includes('notification') ||
-    lower.includes('ic_stat') ||
-    lower.includes('ic_menu') ||
-    lower.includes('btn_') ||
-    lower.includes('common_google') ||
-    lower.includes('design_') ||
-    lower.includes('mtrl_') ||
-    lower.includes('ic_launcher_background')
-  ) {
-    return -1;
-  }
-  let score = 0;
-  if (lower.includes('ic_launcher.png') || lower.includes('ic_launcher.webp')) score += 150;
-  else if (lower.includes('ic_launcher_round')) score += 125;
-  else if (lower.includes('ic_launcher_foreground')) score += 118;
-  else if (lower.includes('ic_launcher')) score += 105;
-  else if (lower.includes('launcher_icon') || lower.includes('app_icon') || lower.includes('appicon')) score += 95;
-  else if (/\/(icon|ic_app|logo|launcher)\.(png|webp|jpg|jpeg)$/.test(lower)) score += 85;
-  else if (lower.includes('mipmap')) score += 50;
-  else if (lower.includes('icon')) score += 30;
-  else return -1;
-
-  if (lower.includes('xxxhdpi')) score += 60;
-  else if (lower.includes('xxhdpi')) score += 50;
-  else if (lower.includes('xhdpi')) score += 40;
-  else if (lower.includes('hdpi')) score += 30;
-  else if (lower.includes('mdpi')) score += 20;
-
-  if (lower.endsWith('.png')) score += 10;
-  else if (lower.endsWith('.webp')) score += 8;
-
-  return score + Math.min(sizeBytes / 1024, 40);
-}
-
-async function extractBestIconFromApkBuffer(apkBuffer: Buffer): Promise<string | null> {
-  try {
-    const zip = await JSZip.loadAsync(apkBuffer);
-    const candidates = Object.values(zip.files).filter(
-      (entry) =>
-        !entry.dir &&
-        /\.(png|webp|jpg|jpeg)$/i.test(entry.name) &&
-        scoreServerIconPath(entry.name) >= 0
-    );
-    let bestEntry: JSZip.JSZipObject | null = null;
-    let bestBuf: Buffer | null = null;
-    let bestScore = -1;
-    for (const entry of candidates) {
-      const buf = await entry.async('nodebuffer');
-      if (buf.byteLength <= 80) continue;
-      const sc = scoreServerIconPath(entry.name, buf.byteLength);
-      if (sc > bestScore) {
-        bestScore = sc;
-        bestEntry = entry;
-        bestBuf = buf;
-      }
-    }
-    if (bestEntry && bestBuf) {
-      const ext = path.extname(bestEntry.name).toLowerCase() || '.png';
-      const iconName = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
-      const iconPath = path.join(ICONS_DIR, iconName);
-      await fs.promises.writeFile(iconPath, bestBuf);
-      mirrorUploadToPublic(iconPath, 'icons', iconName);
-      return `./uploads/icons/${iconName}`;
-    }
-  } catch {
-    // Ignore extraction failure
-  }
-  return null;
 }
 
 interface FirebaseAppletConfig {
@@ -539,7 +467,7 @@ function upsertServerShortLink(database: StoreDatabase, storeApp: StoreApp, over
   const now = new Date().toISOString();
   const existing = database.shortLinks.find((s) => s.code === code || s.appId === storeApp.id);
   const iconUrl = (overrideIcon && overrideIcon.trim()) || storeApp.iconUrl || './media/store/brand_nabd.svg';
-  const previewImageUrl = storeApp.screenshots?.[0] || existing?.previewImageUrl;
+  const previewImageUrl = storeApp.screenshots?.[0];
   if (existing) {
     existing.code = code;
     existing.appId = storeApp.id;
@@ -548,7 +476,11 @@ function upsertServerShortLink(database: StoreDatabase, storeApp: StoreApp, over
     existing.shortDescription = storeApp.shortDescription;
     existing.versionName = storeApp.versionName;
     existing.iconUrl = iconUrl;
-    if (previewImageUrl) existing.previewImageUrl = previewImageUrl;
+    if (previewImageUrl) {
+      existing.previewImageUrl = previewImageUrl;
+    } else {
+      delete existing.previewImageUrl;
+    }
     existing.ownerUid = storeApp.ownerUid;
     existing.updatedAt = now;
     return existing;
@@ -1284,11 +1216,13 @@ async function startServer() {
       list.sort((a, b) => b.downloads - a.downloads);
     }
 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({ apps: list });
   });
 
   // Get single app + its reviews
   app.get('/api/apps/:id', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const found = db.apps.find((a) => a.id === req.params.id);
     if (!found) {
       res.status(404).json({ error: 'التطبيق غير موجود' });
@@ -1420,7 +1354,11 @@ async function startServer() {
           if (/^data:image\/(?:png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
             return trimmed;
           }
-          if (/^(?:\.?\/(?:uploads|media)\/[a-zA-Z0-9._/-]+|https:\/\/[^\s@]{1,480})$/.test(trimmed)) {
+          const safeHttpsUrl = sanitizePublicHttpsImageUrl(trimmed);
+          if (safeHttpsUrl) {
+            return safeHttpsUrl;
+          }
+          if (/^\.?\/(?:uploads|media)\/[a-zA-Z0-9._/-]+$/.test(trimmed)) {
             return trimmed;
           }
           return null;
@@ -1433,11 +1371,6 @@ async function startServer() {
           mirrorUploadToPublic(iconFile.path, 'icons', iconFile.filename);
           if (!parsePortableImageRef(body.portableIconUrl)) {
             iconUrl = `./uploads/icons/${iconFile.filename}`;
-          }
-        } else if (!parsePortableImageRef(body.portableIconUrl) && apkBuffer) {
-          const extractedIcon = await extractBestIconFromApkBuffer(apkBuffer);
-          if (extractedIcon) {
-            iconUrl = extractedIcon;
           }
         }
 
@@ -1646,7 +1579,11 @@ async function startServer() {
           if (/^data:image\/(?:png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
             return trimmed;
           }
-          if (/^(?:\.?\/(?:uploads|media)\/[a-zA-Z0-9._/-]+|https:\/\/[^\s@]{1,480})$/.test(trimmed)) {
+          const safeHttpsUrl = sanitizePublicHttpsImageUrl(trimmed);
+          if (safeHttpsUrl) {
+            return safeHttpsUrl;
+          }
+          if (/^\.?\/(?:uploads|media)\/[a-zA-Z0-9._/-]+$/.test(trimmed)) {
             return trimmed;
           }
           return null;
@@ -1661,14 +1598,6 @@ async function startServer() {
         } else if (iconFile) {
           mirrorUploadToPublic(iconFile.path, 'icons', iconFile.filename);
           nextIconUrl = `./uploads/icons/${iconFile.filename}`;
-        } else if (apkFile) {
-          const apkBuf = await fs.promises.readFile(apkFile.path).catch(() => null);
-          if (apkBuf) {
-            const extractedIcon = await extractBestIconFromApkBuffer(apkBuf);
-            if (extractedIcon) {
-              nextIconUrl = extractedIcon;
-            }
-          }
         }
 
         const screenshotFiles = files?.screenshots || [];
@@ -2202,6 +2131,7 @@ async function startServer() {
   }
 
   app.get('/api/short-links/:code', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const code = String(req.params.code || '').trim();
     if (!/^[a-zA-Z0-9_-]{4,32}$/.test(code)) {
       res.status(400).json({ error: 'الرابط القصير غير صالح' });
@@ -2279,12 +2209,19 @@ async function startServer() {
 
     for (const raw of candidates) {
       const ref = raw.trim().replace(/^\/(?:Play55|Omran-?play-?store)(?=\/)/i, '');
+      const safeHttpsImg = sanitizePublicHttpsImageUrl(ref);
+      if (safeHttpsImg) {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        res.redirect(302, safeHttpsImg);
+        return;
+      }
+
       const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,([A-Za-z0-9+/=]+)$/i.exec(ref);
       if (dataMatch) {
         const mime = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
         const buf = Buffer.from(dataMatch[2], 'base64');
         res.setHeader('Content-Type', mime);
-        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.send(buf);
         return;
       }
@@ -2429,10 +2366,13 @@ async function startServer() {
           shortLink?.shortDescription ||
           foundApp?.shortDescription ||
           `تثبيت تطبيق ${appName} مباشرة بصيغة APK عبر متجر ${STORE_NAME}.`;
+        const directHttpsImg = sanitizePublicHttpsImageUrl(
+          shortLink?.iconUrl || foundApp?.iconUrl || shortLink?.previewImageUrl || foundApp?.screenshots?.[0]
+        );
         return {
           title: `${appName} (v${ver}) — ${STORE_NAME}`,
           description: `${desc} · المطور: ${dev}`,
-          imagePath: `/s/${encodeURIComponent(codeParam)}/image`,
+          imagePath: directHttpsImg || `/s/${encodeURIComponent(codeParam)}/image`,
           pageUrl: req.originalUrl || `/s/${encodeURIComponent(codeParam)}`,
           injectBaseHref: Boolean(req.params?.code),
         };
@@ -2451,10 +2391,13 @@ async function startServer() {
     if (appParam && /^[a-zA-Z0-9_-]{1,128}$/.test(appParam)) {
       const foundApp = db.apps.find((a) => a.id === appParam);
       if (foundApp) {
+        const directHttpsImg = sanitizePublicHttpsImageUrl(
+          foundApp.iconUrl || foundApp.screenshots?.[0]
+        );
         return {
           title: `${foundApp.name} (v${foundApp.versionName}) — ${STORE_NAME}`,
           description: `${foundApp.shortDescription} · المطور: ${foundApp.developer} · ${foundApp.sizeMB.toFixed(1)} MB`,
-          imagePath: `/api/apps/${encodeURIComponent(foundApp.id)}/share-image`,
+          imagePath: directHttpsImg || `/api/apps/${encodeURIComponent(foundApp.id)}/share-image`,
           pageUrl: req.originalUrl || `/apps/${encodeURIComponent(foundApp.id)}`,
           injectBaseHref: Boolean(req.params?.id),
         };
@@ -2491,7 +2434,11 @@ async function startServer() {
         const rawHtml = await fs.promises.readFile(path.join(ROOT_DIR, 'index.html'), 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
         const injected = injectShareMetaIntoHtml(transformed, req, meta);
-        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(injected);
+        res
+          .status(200)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .setHeader('Cache-Control', 'no-store, no-cache, must-revalidate')
+          .send(injected);
       } catch (err) {
         next(err);
       }
@@ -2505,14 +2452,20 @@ async function startServer() {
       const distIndex = path.join(distDir, 'index.html');
       const meta = resolveMetaForRequest(req);
       if (!meta) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.sendFile(distIndex);
         return;
       }
       try {
         const rawHtml = await fs.promises.readFile(distIndex, 'utf8');
         const injected = injectShareMetaIntoHtml(rawHtml, req, meta);
-        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(injected);
+        res
+          .status(200)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .setHeader('Cache-Control', 'no-store, no-cache, must-revalidate')
+          .send(injected);
       } catch {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.sendFile(distIndex);
       }
     });

@@ -93,11 +93,15 @@ service cloud.firestore {
         && data.ageRating is string && data.ageRating.size() >= 1 && data.ageRating.size() <= 16
         && data.sizeMB is number && data.sizeMB > 0
         && data.iconUrl is string && data.iconUrl.size() <= 120000
-        && data.screenshots is list && data.screenshots.size() <= 4
+        && data.screenshots is list && data.screenshots.size() <= 8
         && (data.screenshots.size() == 0 || (data.screenshots[0] is string && data.screenshots[0].size() <= 120000))
         && (data.screenshots.size() < 2 || (data.screenshots[1] is string && data.screenshots[1].size() <= 120000))
         && (data.screenshots.size() < 3 || (data.screenshots[2] is string && data.screenshots[2].size() <= 120000))
         && (data.screenshots.size() < 4 || (data.screenshots[3] is string && data.screenshots[3].size() <= 120000))
+        && (data.screenshots.size() < 5 || (data.screenshots[4] is string && data.screenshots[4].size() <= 120000))
+        && (data.screenshots.size() < 6 || (data.screenshots[5] is string && data.screenshots[5].size() <= 120000))
+        && (data.screenshots.size() < 7 || (data.screenshots[6] is string && data.screenshots[6].size() <= 120000))
+        && (data.screenshots.size() < 8 || (data.screenshots[7] is string && data.screenshots[7].size() <= 120000))
         && data.apkFilename is string && data.apkFilename.size() <= 200
         && data.hasCustomApk is bool
         && (!('isBinaryManifest' in data) || data.isBinaryManifest is bool)

@@ -20,7 +20,7 @@
 8. Mutating immutable `ownerUid` or `createdAt` on `update` `/apps/app-123` -> `PERMISSION_DENIED`
 9. Client-forged timestamp (`updatedAt != request.time`) on `/apps/app-123` -> `PERMISSION_DENIED`
 10. Non-HTTPS `externalApkUrl` (`javascript:alert(1)` or `http://...`) on `/apps/app-123` -> `PERMISSION_DENIED`
-11. Oversized `screenshots` array (> 4) or oversized string (`name` > 120) -> `PERMISSION_DENIED`
+11. Oversized `screenshots` array (> 8) or oversized string (`name` > 120) -> `PERMISSION_DENIED`
 12. Orphaned review on nonexistent `/apps/missing-id/reviews/rev-1` -> `PERMISSION_DENIED`
 13. Arbitrary `reviewCount` inflation (`reviewCount: 999` instead of `+1`) by non-owner reviewer -> `PERMISSION_DENIED`
 14. Invalid path variable ID (`../bad-id`) -> `PERMISSION_DENIED`

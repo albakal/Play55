@@ -64,6 +64,28 @@ export function sanitizePublicHttpsApkUrl(raw: unknown): string | null {
   }
 }
 
+/**
+ * Validates and normalizes an external HTTPS image URL (icon or promotional screenshot).
+ */
+export function sanitizePublicHttpsImageUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1000) return null;
+  if (/\s/.test(trimmed)) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (isPrivateOrLocalHostname(parsed.hostname)) return null;
+    const normalized = parsed.toString();
+    if (normalized.length > 1000 || /\s/.test(normalized)) return null;
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
 export function isGitHubReleaseApkUrl(url?: string | null): boolean {
   if (!url) return false;
   try {

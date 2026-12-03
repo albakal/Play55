@@ -283,7 +283,7 @@ function sanitizeImageRefForHash(url: string, maxDataLen: number): string {
     return `./api/brand-icon/${brandMatch[1].toLowerCase()}`;
   }
   if (trimmed.startsWith('https://')) {
-    return trimmed.length <= 500 ? trimmed : '';
+    return trimmed.length <= 1000 && !/\s/.test(trimmed) ? trimmed : '';
   }
   return '';
 }
@@ -537,7 +537,7 @@ function hydrateSnapshotPayload(
           .filter((s): s is string => typeof s === 'string')
           .map((s) => sanitizeImageRefForHash(s, 120_000))
           .filter(Boolean)
-          .slice(0, 4)
+          .slice(0, 8)
       : [],
     apkFilename: typeof parsed.fn === 'string' ? parsed.fn.slice(0, 200) : '',
     hasCustomApk: Boolean(parsed.hc),

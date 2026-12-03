@@ -23,6 +23,7 @@ import {
   cloudPublishOrUpdateApp,
   cloudResolveShortLink,
   isPortableMediaRef,
+  isUnportableMediaRef,
   needsCloudMediaRepair,
   signInWithGoogle,
   signOutDeveloper,
@@ -422,19 +423,16 @@ export default function App() {
           ? older.iconUrl
           : newer.iconUrl || older.iconUrl;
 
-        const newerHasPortableShots =
-          (newer.screenshots || []).length > 0 &&
-          (newer.screenshots || []).every((s) => isPortableMediaRef(s));
+        const newerShots = newer.screenshots || [];
+        const olderShots = older.screenshots || [];
+        const newerHasUnportableShots = newerShots.some((s) => isUnportableMediaRef(s));
         const olderHasPortableShots =
-          (older.screenshots || []).length > 0 &&
-          (older.screenshots || []).every((s) => isPortableMediaRef(s));
-        const bestScreenshots = newerHasPortableShots
-          ? newer.screenshots
+          olderShots.length > 0 && olderShots.every((s) => isPortableMediaRef(s));
+        const bestScreenshots = !newerHasUnportableShots
+          ? newerShots
           : olderHasPortableShots
-          ? older.screenshots
-          : (newer.screenshots || []).length > 0
-          ? newer.screenshots
-          : older.screenshots;
+          ? olderShots
+          : newerShots;
 
         const statsWinner =
           (older.reviewCount || 0) > (newer.reviewCount || 0) ? older : newer;
@@ -443,6 +441,8 @@ export default function App() {
           (newer.versionHistory?.length || 0) >= (older.versionHistory?.length || 0)
             ? newer.versionHistory
             : older.versionHistory;
+
+        const timeClose = Math.abs(existingTime - incomingTime) <= 2000;
 
         merged.set(item.id, {
           ...newer,
@@ -456,7 +456,7 @@ export default function App() {
           averageRating: statsWinner.averageRating,
           reviewCount: statsWinner.reviewCount,
           ratingDistribution: statsWinner.ratingDistribution,
-          syncedToCloud: Boolean(existing.syncedToCloud || item.syncedToCloud),
+          syncedToCloud: Boolean(newer.syncedToCloud || (older.syncedToCloud && timeClose)),
         });
       }
     }
@@ -492,7 +492,9 @@ export default function App() {
     const cloudPromise = cloudListApps().catch(() => [] as StoreApp[]);
 
     try {
-      const res = await fetch(resolveStorePath(`api/apps?sort=${encodeURIComponent(sort)}`));
+      const res = await fetch(resolveStorePath(`api/apps?sort=${encodeURIComponent(sort)}`), {
+        cache: 'no-store',
+      });
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
         throw new Error('Static fallback');
@@ -500,12 +502,18 @@ export default function App() {
       setServerOnline(true);
       const data = (await res.json()) as { apps: StoreApp[] };
       const cloudApps = await cloudPromise;
-      const cloudIds = new Set(cloudApps.map((c) => c.id));
-      const backendApps = data.apps.map((a) => ({
-        ...a,
-        serverSynced: true,
-        syncedToCloud: FALLBACK_APP_IDS.has(a.id) || cloudIds.has(a.id) || Boolean(a.syncedToCloud),
-      }));
+      const cloudMap = new Map(cloudApps.map((c) => [c.id, c]));
+      const backendApps = data.apps.map((a) => {
+        const cloudCounterpart = cloudMap.get(a.id);
+        const backendTime = new Date(a.updatedAt).getTime() || 0;
+        const cloudTime = cloudCounterpart ? new Date(cloudCounterpart.updatedAt).getTime() || 0 : 0;
+        const isCloudCurrent = Boolean(cloudCounterpart && cloudTime >= backendTime - 1000);
+        return {
+          ...a,
+          serverSynced: true,
+          syncedToCloud: FALLBACK_APP_IDS.has(a.id) || isCloudCurrent,
+        };
+      });
       const overlaid = await applyLocalStatsOverlayList(mergeAppLists(backendApps, cloudApps));
       setApps(sortCatalogApps(overlaid, sort));
     } catch {
@@ -736,7 +744,9 @@ export default function App() {
         let effectiveServerOnline = serverOnline;
         let backendDetail: AppDetailResponse | null = null;
         try {
-          const res = await fetch(resolveStorePath(`api/apps/${encodeURIComponent(appId)}`));
+          const res = await fetch(resolveStorePath(`api/apps/${encodeURIComponent(appId)}`), {
+            cache: 'no-store',
+          });
           const contentType = res.headers.get('content-type') || '';
           if (res.ok && contentType.includes('application/json')) {
             effectiveServerOnline = true;
@@ -848,7 +858,8 @@ export default function App() {
         // 1. Try Express backend short-link resolver (/api/short-links/:code)
         try {
           const res = await fetch(
-            resolveStorePath(`api/short-links/${encodeURIComponent(shortCode)}`)
+            resolveStorePath(`api/short-links/${encodeURIComponent(shortCode)}`),
+            { cache: 'no-store' }
           );
           const ct = res.headers.get('content-type') || '';
           if (res.ok && ct.includes('application/json')) {
@@ -1115,7 +1126,11 @@ export default function App() {
 
   const handleAppSaved = (savedApp: StoreApp, isUpdate: boolean) => {
     if (isUpdate) {
-      setApps((prev) => prev.map((a) => (a.id === savedApp.id ? savedApp : a)));
+      setApps((prev) =>
+        prev.some((a) => a.id === savedApp.id)
+          ? prev.map((a) => (a.id === savedApp.id ? savedApp : a))
+          : [savedApp, ...prev]
+      );
       setDetailData((prev) =>
         prev && prev.app.id === savedApp.id ? { ...prev, app: savedApp } : prev
       );

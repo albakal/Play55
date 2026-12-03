@@ -16,6 +16,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   getFirestore,
   limit,
   orderBy,
@@ -39,7 +40,10 @@ import {
   isValidAppId,
   isValidShortCode,
 } from './utils/shareLink.ts';
-import { sanitizePublicHttpsApkUrl } from './utils/urlValidation.ts';
+import {
+  sanitizePublicHttpsApkUrl,
+  sanitizePublicHttpsImageUrl,
+} from './utils/urlValidation.ts';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -204,7 +208,7 @@ function mapFirestoreDocToStoreApp(raw: Record<string, unknown>, docId: string):
     sizeMB: Math.max(0.01, Number(raw.sizeMB) || 1),
     iconUrl: typeof raw.iconUrl === 'string' ? raw.iconUrl : '',
     screenshots: Array.isArray(raw.screenshots)
-      ? raw.screenshots.filter((s): s is string => typeof s === 'string').slice(0, 4)
+      ? raw.screenshots.filter((s): s is string => typeof s === 'string').slice(0, 8)
       : [],
     apkFilename: typeof raw.apkFilename === 'string' ? raw.apkFilename : '',
     hasCustomApk: Boolean(raw.hasCustomApk),
@@ -435,7 +439,7 @@ export async function compressImageDataUrlForCloud(
   }
 
   if (trimmed.startsWith('https://')) {
-    return trimmed.length <= 500 ? trimmed : '';
+    return sanitizePublicHttpsImageUrl(trimmed) || '';
   }
 
   // Relative upload path (./uploads/..., /uploads/...) or blob: URL -> fetch & convert to portable data URL
@@ -463,10 +467,26 @@ export async function compressImageDataUrlForCloud(
   }
 }
 
+async function getDocFresh(ref: ReturnType<typeof doc>) {
+  try {
+    return await getDocFromServer(ref);
+  } catch {
+    return await getDoc(ref);
+  }
+}
+
+async function getDocsFresh(q: ReturnType<typeof query>) {
+  try {
+    return await getDocsFromServer(q);
+  } catch {
+    return await getDocs(q);
+  }
+}
+
 export async function cloudListApps(): Promise<StoreApp[]> {
   try {
     const q = query(collection(db, 'apps'), orderBy('updatedAt', 'desc'), limit(200));
-    const snap = await getDocs(q);
+    const snap = await getDocsFresh(q);
     return snap.docs
       .map((d) => mapFirestoreDocToStoreApp(d.data() as Record<string, unknown>, d.id))
       .filter((a) => !LEGACY_DEMO_APP_IDS.has(a.id));
@@ -481,7 +501,7 @@ export async function cloudGetAppDetail(appId: string): Promise<AppDetailRespons
 
   let snap;
   try {
-    snap = await getDoc(doc(db, 'apps', appId));
+    snap = await getDocFresh(doc(db, 'apps', appId));
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, docPath);
   }
@@ -494,7 +514,7 @@ export async function cloudGetAppDetail(appId: string): Promise<AppDetailRespons
 
   let reviews: ReviewItem[] = [];
   try {
-    const revSnap = await getDocs(
+    const revSnap = await getDocsFresh(
       query(collection(db, 'apps', appId, 'reviews'), orderBy('createdAt', 'desc'), limit(100))
     );
     reviews = revSnap.docs.map((d) => {
@@ -515,7 +535,7 @@ export async function cloudGetAppDetail(appId: string): Promise<AppDetailRespons
 
   let versionHistory: AppVersionRecord[] = [];
   try {
-    const verSnap = await getDocs(
+    const verSnap = await getDocsFresh(
       query(collection(db, 'apps', appId, 'versions'), orderBy('releasedAt', 'desc'), limit(25))
     );
     versionHistory = verSnap.docs.map((d) => {
@@ -624,7 +644,7 @@ export async function cloudPublishOrUpdateApp(
     safeIconUrl = './media/store/brand_nabd.svg';
   }
 
-  const rawShots = (appData.screenshots || []).slice(0, 4);
+  const rawShots = (appData.screenshots || []).slice(0, 8);
   let safeScreenshots: string[] = [];
   for (let i = 0; i < rawShots.length; i++) {
     let compressed = await compressImageDataUrlForCloud(rawShots[i], 100_000, 720);
@@ -697,8 +717,10 @@ export async function cloudPublishOrUpdateApp(
     mutableFields.externalApkUrl = safeExternalApkUrl;
   }
 
+  const nowIso = new Date().toISOString();
   const syncedAppResult: StoreApp = {
     ...appData,
+    shortCode: appData.shortCode || generateShortCodeForAppId(appData.id),
     name: cleanName,
     developer: cleanDeveloper,
     shortDescription: cleanShortDesc,
@@ -709,10 +731,11 @@ export async function cloudPublishOrUpdateApp(
     externalApkUrl: safeExternalApkUrl || undefined,
     syncedToCloud: true,
     ownerUid: appData.ownerUid || fbUser.uid,
+    updatedAt: nowIso,
   };
 
   try {
-    const existingSnap = isUpdate ? await getDoc(ref) : null;
+    const existingSnap = isUpdate ? await getDocFresh(ref) : null;
 
     if (isUpdate && existingSnap?.exists()) {
       const updatePayload: Record<string, unknown> = { ...mutableFields };
@@ -721,8 +744,11 @@ export async function cloudPublishOrUpdateApp(
       }
       await updateDoc(ref, updatePayload);
       await recordCloudAppVersion(syncedAppResult, fbUser.uid).catch(() => null);
-      await cloudUpsertShortLink(syncedAppResult).catch(() => null);
-      return { ok: true, syncedApp: syncedAppResult };
+      const shortCode = await cloudUpsertShortLink(syncedAppResult).catch(() => null);
+      return {
+        ok: true,
+        syncedApp: shortCode ? { ...syncedAppResult, shortCode } : syncedAppResult,
+      };
     }
 
     const createPayload: Record<string, unknown> = {
@@ -829,7 +855,7 @@ export async function cloudResolveShortLink(
   const docPath = `shortLinks/${code}`;
   let snap;
   try {
-    snap = await getDoc(doc(db, 'shortLinks', code));
+    snap = await getDocFresh(doc(db, 'shortLinks', code));
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, docPath);
   }
